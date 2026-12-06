@@ -436,8 +436,9 @@ Supports two authentication modes:
 #. Checks Redis cache at ``auth:key:{lookup_hash}`` (TTL: 300s).
 #. On miss, queries the ``api_keys`` table via :class:`ApiKeyRepository`.
 #. Verifies the raw key against the salted hash from the DB.
-#. Sets ``scope["state"]`` fields: ``auth_type="api_key"``, ``user_id``,
-   ``user_id`` (``created_by``), ``api_key_scopes``, ``api_key_project_id``.
+#. Sets ``scope["state"]`` fields: ``auth_type="api_key"``, ``user_id``
+   (the key's owner — ``created_by``), ``created_by``,
+   ``api_key_scopes``, ``api_key_project_id``.
 #. Updates ``last_used`` timestamp on the API key (fire-and-forget).
 #. Caches the result in Redis (fire-and-forget).
 
@@ -1111,11 +1112,6 @@ Prefix: ``/admin/platform-config``
      - JWT dashboard session + ``configuration:write``
      - Partially update platform config. Only provided fields are changed.
        Set a field to ``null`` to clear it.
-   * - ``PUT``
-     - ``/admin/platform-config``
-     - JWT dashboard session + ``configuration:write``
-     - Merge-alias for ``PATCH`` — provided fields are merged, omitted
-       fields are preserved.
 
 Admin — Schemas
 ===============

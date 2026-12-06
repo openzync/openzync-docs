@@ -340,8 +340,8 @@ Registration & Onboarding
      search type (hybrid, BM25, vector), traversal depth, SurrealDB
      connection fields
    - **Behaviour**: Context cache TTL, audit log response body toggle
-5. On save, ``PUT /admin/platform-config`` stores the configuration and the user
-   is redirected to ``/overview``
+5. On save, ``PATCH /v1/me/config`` stores the user's personal config override
+   and the user is redirected to ``/overview``
 
 Login Flow
 ===========

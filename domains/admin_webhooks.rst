@@ -1123,18 +1123,8 @@ Router prefix: ``/admin/platform-config``, tags: ``Admin - Platform Config``
    explicitly provided in the request body are updated.  Set a field to
    ``null`` to remove it from the stored config.
 
-   Requires ``admin:write`` scope.
 
-.. function:: routers.admin_platform_config.replace_platform_config(body, _user_id, service) -> PlatformConfigBase
-
-   ``PUT /admin/platform-config``
-
-   Replace the entire organization configuration.  Every field is stored as
-   provided.  Fields set to ``null`` are stored as ``null``.  Fields not
-   included in the request body are **removed** from the stored config.
-   Prefer ``PATCH`` for updating individual fields.
-
-   Requires ``admin:write`` scope.
+   Requires ``configuration:write`` scope.
 
 .. function:: routers.admin_platform_config.test_platform_config(body, request, _user_id, service) -> TestPlatformConfigResponse
 
@@ -1533,7 +1523,7 @@ Key Schemas
 
 .. class:: UpdatePlatformConfigRequest
 
-   Request body for ``PATCH /admin/platform-config`` and ``PUT /admin/platform-config``.
+   Request body for ``PATCH /admin/platform-config``.
    Same shape as ``PlatformConfigBase`` — every field is optional, only provided
    fields are updated.  Set a field to ``null`` to remove it.
 

@@ -358,16 +358,15 @@ Module: ``models/api_key.py``
       * - ``id``
         - ``UUID`` (PK)
         - Primary key
-      * - ``organization_id``
-        - ``UUID`` (FK)
-        - Owning organization; ``ON DELETE CASCADE``
       * - ``project_id``
         - ``UUID`` (FK)
         - Project scope — every key belongs to exactly one project;
           ``ON DELETE CASCADE``
       * - ``created_by``
-        - ``UUID`` (FK) \| ``None``
-        - JWT user who created this key; ``ON DELETE SET NULL``
+        - ``UUID`` (FK)
+        - Owning user — the RLS owner, the tenant scope, and the request
+          identity of an API-key authenticated request; ``NOT NULL``,
+          ``ON DELETE CASCADE``
       * - ``lookup_hash``
         - ``Text`` (UNIQUE)
         - Unsalted SHA-256 for fast cache/DB lookup
@@ -402,7 +401,7 @@ Module: ``models/api_key.py``
    Constraints:
 
    * ``CHECK (prefix IN ('oz_live_', 'oz_test_'))``
-   * Index on ``organization_id`` and ``created_by``.
+   * Index on ``created_by``.
 
 RefreshToken
 ~~~~~~~~~~~~
@@ -1217,12 +1216,14 @@ Business logic for project-scoped API key lifecycle management.
    :param redis.asyncio.Redis | None redis: Optional Redis client for
        auth cache invalidation.
 
-   .. method:: create_project_key(organization_id, project_id, payload, created_by=None)
+   .. method:: create_project_key(user_id, project_id, payload, actor_permissions=None)
 
-      :param UUID organization_id: Owning organization.
+      :param UUID user_id: Owning user — persisted as ``created_by``, the
+         key's single owner (RLS owner and request identity).
       :param UUID project_id: Project scope.
       :param CreateApiKeyRequest payload: Key name.
-      :param UUID | None created_by: Optional user UUID (from JWT session).
+      :param frozenset[str] | None actor_permissions: Creator's grantable
+         permission set (``None`` = wildcard/admin — no cap applied).
       :returns: ``(ApiKey, raw_key_string)`` tuple.
 
       Generates a cryptographically random key (48 CSPRNG bytes, base62
@@ -1230,15 +1231,17 @@ Business logic for project-scoped API key lifecycle management.
       computes an unsalted lookup hash, and persists all three.  The raw
       key string is returned exactly once.
 
-   .. method:: list_project_keys(organization_id, project_id)
+   .. method:: list_project_keys(user_id, project_id)
 
-      :param UUID organization_id: Owning organization.
+      :param UUID user_id: Owning user — matched against
+         ``ApiKey.created_by``.
       :param UUID project_id: Project scope.
       :returns: List of ``ApiKey`` records, newest first, excluding revoked.
 
-   .. method:: revoke_project_key(organization_id, project_id, key_id)
+   .. method:: revoke_project_key(user_id, project_id, key_id)
 
-      :param UUID organization_id: Owning organization.
+      :param UUID user_id: Owning user — matched against
+         ``ApiKey.created_by``.
       :param UUID project_id: Project scope.
       :param UUID key_id: API key UUID.
       :returns: The revoked ``ApiKey``, or ``None`` if not found.
@@ -2040,24 +2043,29 @@ Module: ``repositories/api_key_repository.py``
 
    :param AsyncSession db: SQLAlchemy async session.
 
-   .. method:: list_by_org(organization_id, include_revoked=False, project_id=None)
+   .. method:: list_by_org(user_id, include_revoked=False, project_id=None)
 
-      :param UUID organization_id: Tenant scope.
+      :param UUID user_id: Tenant scope — matched against
+         ``ApiKey.created_by``.
       :param bool include_revoked: If ``True``, include revoked keys.
       :param UUID | None project_id: Filter by project.
       :returns: All matching ``ApiKey`` records, newest first.
 
-   .. method:: get_by_id(organization_id, key_id, project_id=None)
+   .. method:: get_by_id(user_id, key_id, project_id=None)
 
+      :param UUID user_id: Tenant scope — matched against
+         ``ApiKey.created_by``.
       :returns: ``ApiKey`` if found, or ``None``.
 
-   .. method:: create(organization_id, lookup_hash, key_hash, salt, prefix, name, permissions=None, project_id=None, created_by=None)
+   .. method:: create(user_id, lookup_hash, key_hash, salt, prefix, name, permissions=None, project_id=None)
 
+      :param UUID user_id: Owning user — persisted as ``created_by``.
       :returns: Newly created ``ApiKey``.
 
-   .. method:: revoke(organization_id, key_id, project_id=None)
+   .. method:: revoke(user_id, key_id, project_id=None)
 
-      :param UUID organization_id: Tenant scope.
+      :param UUID user_id: Tenant scope — matched against
+         ``ApiKey.created_by``.
       :param UUID key_id: Key to revoke.
       :param UUID | None project_id: Additional scope filter.
       :returns: Revoked ``ApiKey``, or ``None`` if not found.

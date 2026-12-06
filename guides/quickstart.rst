@@ -47,7 +47,7 @@ What the installer does:
 
 * Installs distro-repo prerequisites (Docker + Compose v2 via apt/dnf/pacman/brew).
 * Asks interactive prompts (frontend on/off, bundled vs external Postgres, CORS/hosts, ports).
-* Writes secrets to ``~/.openzync/.env`` with mode ``0600``.
+* Writes runtime secrets to ``~/.openzync/.env`` and the backend compose env file (``openzync-core/.env``) with mode ``0600``.
 * Pulls public GHCR images — no build step.
 * Waits ``/health``-gated until the API is ready, then prints the URLs.
 

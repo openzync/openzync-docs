@@ -123,10 +123,10 @@ Secrets backup
 
 .. important::
 
-   Generated secrets live in ``~/.openzync/.env`` with mode ``0600``.
-   Back it up in a password manager or vault. Losing it means
-   regenerating every secret and re-creating per-user credentials
-   from scratch.
+   Generated runtime secrets live in ``~/.openzync/.env`` (backup) and
+   ``openzync-core/.env`` (compose runtime), both mode ``0600``. Back
+   them up in a password manager or vault. Losing ``OZ_SECRET_KEY``
+   invalidates all JWTs.
 
 First login
 ~~~~~~~~~~~
