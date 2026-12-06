@@ -25,8 +25,8 @@ project = "openzync"
 copyright = "2024, Rohan Shaw and Nikita Prasad"  # noqa: A001
 
 author = "Rohan Shaw and Nikita Prasad"
-release = "0.1.0"
-version = "0.1.0"
+release = "1.1.0"
+version = "1.1.0"
 
 # ── General configuration ─────────────────────────────────────────────────────
 
