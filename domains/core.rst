@@ -203,8 +203,8 @@ Settings
 
       Master switch for provider-side prompt caching.  When ``True``,
       Anthropic gets ``cache_control`` markers on system prompts,
-      OpenAI/Azure get automatic prefix caching, and OpenRouter gets
-      ``session_id`` for sticky routing.  Read from ``OZ_PROMPT_CACHING_ENABLED``.
+      OpenAI/Azure get automatic prefix caching.  Read from
+      ``OZ_PROMPT_CACHING_ENABLED``.
 
    .. attribute:: PROMPT_CACHING_ANTHROPIC_MIN_TOKENS
 

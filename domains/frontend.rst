@@ -331,10 +331,12 @@ Registration & Onboarding
    → tokens stored → redirected to ``/onboarding``
 4. **Onboarding wizard** (``/onboarding``): A single-page setup form
    covering:
-   - **LLM Configuration**: Backend (OpenAI, Anthropic, OpenRouter, Azure,
-     Ollama, OpenAI-compatible), model name, temperature, max tokens
-   - **API Keys**: Secret inputs for OpenAI, Anthropic, OpenRouter, Azure
-     keys, plus Azure endpoint and Ollama base URL
+   - **LLM Configuration**: Backend (OpenAI, Anthropic, Azure, Ollama,
+     any OpenAI-compatible endpoint via ``openai_like``), model name,
+     temperature, max tokens
+   - **API Keys**: Secret inputs for OpenAI, Anthropic, Azure keys, plus
+     the ``llm_base_url`` / ``llm_api_key`` used by any OpenAI-compatible
+     endpoint, Azure endpoint and Ollama base URL
    - **Embeddings**: Backend provider, model, dimensions, API key
    - **Knowledge Graph**: Backend (PostgreSQL/pgvector, SurrealDB, or none),
      search type (hybrid, BM25, vector), traversal depth, SurrealDB

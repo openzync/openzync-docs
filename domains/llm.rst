@@ -53,6 +53,10 @@ Data Types
 
       :value: ``"openai"``
 
+   .. attribute:: OPENAI_LIKE
+
+      :value: ``"openai_like"``
+
    .. attribute:: AZURE
 
       :value: ``"azure"``
@@ -60,12 +64,6 @@ Data Types
    .. attribute:: ANTHROPIC
 
       :value: ``"anthropic"``
-
-   .. versionchanged:: 0.6.0
-
-      ``OPENROUTER`` was added to this enum.  Previously ``"openrouter"``
-      was only registered with :class:`LLMBackendRegistry` without a
-      corresponding enum member.
 
 .. class:: TokenUsage
 
@@ -147,8 +145,10 @@ Data Types
                                     ``anthropic_cache_ttl``
    OpenAI / Azure                   ``enabled`` (automatic prefix caching
                                     needs no additional config)
-   OpenRouter                       ``enabled``, ``session_id`` (for
-                                    sticky routing to the same upstream)
+   ``openai_like``                  *(none)*   Accepted but unused by the
+                                               backend; any provider-side
+                                               caching is the endpoint's own
+                                               behaviour.
    Ollama                           *(none)*   Caching is always disabled.
    ================================ ========== ==================================
 
@@ -185,10 +185,10 @@ Data Types
       :type: str | None
       :value: ``None``
 
-      Session identifier for OpenRouter sticky routing.  When set, the
-      ``session_id`` is included in the request body, encouraging
-      OpenRouter to route to the same upstream provider across calls,
-      improving cache hit rates.
+      Optional session identifier carried on the config.  No built-in
+      backend currently consumes it (``OpenAILikeBackend._chat`` accepts
+      ``cache_config`` but does not use it), so setting it has no effect
+      with the built-in providers.
 
 .. class:: ChatResponse
 
@@ -207,7 +207,8 @@ Data Types
       :type: str
 
       The generated text content.  When the LLM returns tool calls (OpenAI /
-      Azure / OpenRouter), the function arguments are extracted and returned
+      Azure / OpenAI-compatible endpoint), the function arguments are
+      extracted and returned
       here so the caller sees a single string regardless of transport.
 
    .. attribute:: model
@@ -271,7 +272,8 @@ Helper Functions
        ``"prompt_caching"`` key with ``enabled``, ``anthropic_min_tokens``,
        ``anthropic_cache_ttl``.
    :type platform_config: dict | None
-   :param session_id: Optional session ID for OpenRouter sticky routing.
+   :param session_id: Optional session ID carried on the returned
+       :class:`PromptCachingConfig`.  No built-in backend consumes it.
    :type session_id: str | None
    :rtype: PromptCachingConfig
 
@@ -555,7 +557,7 @@ Backend Registry — :class:`LLMBackendRegistry`
       List all registered provider names::
 
           providers = LLMBackendRegistry.list_available()
-          # → ["ollama", "openai", "azure", "anthropic", "openrouter"]
+          # → ["ollama", "openai", "openai_like", "azure", "anthropic"]
 
 
 Resolution — :func:`resolve_backend`
@@ -601,8 +603,8 @@ Resolution — :func:`resolve_backend`
 
 .. function:: _create_backend(provider, config=None)
 
-   :param str provider: One of ``"ollama"``, ``"openai"``, ``"azure"``,
-       ``"anthropic"``, ``"openrouter"``.
+   :param str provider: One of ``"ollama"``, ``"openai"``, ``"openai_like"``,
+       ``"azure"``, ``"anthropic"``.
    :param config: Optional dict with provider-specific overrides.
        Required fields vary by provider (see individual backend docs).
    :type config: dict | None
@@ -624,7 +626,8 @@ Resolution — :func:`resolve_backend`
    ``"azure"``            ``azure_endpoint``, ``azure_api_key``,
                           ``azure_deployment``
    ``"anthropic"``        ``anthropic_api_key`` (``anthropic_model`` optional)
-   ``"openrouter"``       ``api_key``, ``model``
+   ``"openai_like"``      ``base_url`` (required; ``api_key``
+                          and ``model`` optional)
    ====================== ==================================================
 
 
@@ -967,44 +970,29 @@ AnthropicBackend
        print(response.usage.cache_read_input_tokens)
 
 
-OpenRouterBackend
+OpenAILikeBackend
 ~~~~~~~~~~~~~~~~~
 
-.. class:: OpenRouterBackend(api_key, model)
+.. class:: OpenAILikeBackend(base_url, api_key=None, model=None)
 
-   LLM backend powered by `OpenRouter <https://openrouter.ai/>`_'s unified
-   API.  Uses an OpenAI-compatible client pointed at
-   ``https://openrouter.ai/api/v1``.
+   LLM backend for any OpenAI-compatible HTTP endpoint.  Uses the official
+   ``openai`` library (:class:`openai.AsyncOpenAI`) pointed at a custom
+   ``base_url`` — e.g. a self-hosted vLLM server, Ollama's OpenAI-compatible
+   endpoint, or a LiteLLM proxy.  The provider is selected as
+   ``"openai_like"`` (``LLMProvider.OPENAI_LIKE``); there is no fixed
+   upstream URL baked into the backend.
 
-   .. versionchanged:: 0.6.0
+   Chat only: this backend (like every built-in backend) has no ``embed``
+   implementation — embeddings are produced separately by
+   ``core.embeddings`` (``embed_passage`` / ``embed_query``), which calls
+   the sole embedder: Ollama's ``nomic-embed-text:v1.5`` model served via
+   its ``/api/embed`` endpoint.  They are not produced by the LLM backend
+   hierarchy.
 
-      Embeddings are now supported.  OpenRouter proxies the
-      ``/v1/embeddings`` endpoint via the same OpenAI-compatible client.
-      The model name and dimension are configured separately from the chat
-      model via ``platform_config.embedding_model`` and ``platform_config.embedding_dim``.
-
-   .. attribute:: embedding_dim
-
-      :type: int
-      :value: ``0``
-
-      Returns ``0`` because the dimension is dynamic per model.  Set the
-      expected dimension via ``platform_config.embedding_dim`` — it is validated
-      at runtime in the worker tasks and used for the pgvector column cast
-      in :class:`~services.hybrid_retriever.HybridRetriever`.
-
-   ``embed`` supported kwargs:
-
-   * ``model`` — the embedding model name (required).  Passed from
-     ``platform_config.embedding_model`` at call time.
-
-   Raises :class:`~core.exceptions.LLMConfigurationError` if no ``model``
-   kwarg is provided.
-
-   .. attribute:: BASE_URL
+   .. attribute:: DEFAULT_MODEL
 
       :type: ClassVar[str]
-      :value: ``"https://openrouter.ai/api/v1"``
+      :value: ``"gpt-4o-mini"``
 
    .. attribute:: MAX_RETRIES
 
@@ -1013,74 +1001,75 @@ OpenRouterBackend
 
    .. rubric:: Constructor
 
-   :param str api_key: OpenRouter API key (required).  Raises
-       :class:`LLMConfigurationError` if empty.
-   :param str model: OpenRouter model identifier (required).  Examples:
-       ``"openai/gpt-4o"``, ``"anthropic/claude-sonnet-4"``,
-       ``"google/gemini-1.5-pro"``.  Raises :class:`LLMConfigurationError`
-       if ``None`` or empty.
+   :param str base_url: Base URL of the OpenAI-compatible endpoint
+       (required).  A trailing ``/`` is stripped.  Raises
+       :class:`ValueError` if empty.
+   :param str api_key: API key for the endpoint (optional).  Endpoints
+       without auth use the ``"not-needed"`` placeholder when omitted —
+       there is no env-var fallback; supply it via per-user config
+       (``llm_api_key``).
+       :type api_key: str | None
+   :param str model: Model identifier passed to the endpoint (optional;
+       falls back to :attr:`DEFAULT_MODEL`).
+       :type model: str | None
 
-   Unlike the other backends, both parameters **must** be provided —
-   there is no default model and no env-var fallback.
-
-   The client includes HTTP headers identifying the app to OpenRouter:
-
-   * ``HTTP-Referer`` → ``"https://github.com/rohnsha0/openzync"``
-   * ``X-OpenRouter-Title`` → ``"OpenZync - Agent Memory Platform"``
+   ``base_url`` is the only required parameter.  Via unified config,
+   ``_create_backend`` passes ``config.base_url``, ``config.api_key`` and
+   ``config.model`` through; ``PROVIDER_REQUIREMENTS["openai_like"]``
+   (``base_url`` required, ``api_key``/``model`` optional) is validated
+   fail-closed by ``core.llm_backends.validate_llm_config`` before
+   construction.
 
    .. rubric:: Provider Overrides
 
-   ``_chat`` supported kwargs:
+   ``_chat`` supported kwargs — ``model`` and ``temperature`` (default
+   ``0.0``) are popped first, the rest are forwarded to the endpoint's
+   OpenAI-compatible chat-completions call:
 
    * ``model`` — override the model.
-   * ``temperature`` (default: ``0.1``)
-   * ``max_tokens`` (default: ``4096``)
+   * ``temperature`` (default: ``0.0``)
+   * ``max_tokens``, ``top_p``, ``frequency_penalty``,
+     ``presence_penalty``, ``stop`` — forwarded as-is.
 
-   .. rubric:: Session Stickiness
+   .. rubric:: Caching
 
-   When ``cache_config.enabled`` is ``True`` and ``cache_config.session_id``
-   is set, a ``session_id`` field is included in the request body
-   (via ``extra_body``).  This encourages OpenRouter to route consecutive
-   requests to the same upstream provider, improving cache hit rates.
+   ``cache_config`` is accepted but not used: the backend sends no caching
+   markers or headers and no session/routing fields.  Any provider-side
+   caching is entirely the endpoint's own behaviour.  If the endpoint
+   returns OpenAI-style ``prompt_tokens_details``, cached-token counts are
+   still parsed into :class:`TokenUsage` via ``_parse_openai_usage`` (the
+   same parser used by :class:`OpenAIBackend`).
 
-   .. rubric:: Empty Response Handling
+   .. rubric:: Tool Call Extraction
 
-   When the response content is ``None``:
+   When ``response.choices[0].message.content`` is ``None`` but tool calls
+   are present, the first tool call's ``function.arguments`` (JSON string)
+   is returned as the content, with an ``llm.tool_call_extracted`` log
+   event.  If there are no tool calls either, :class:`ValueError` is
+   raised.
 
-   * If ``finish_reason`` is ``"content_filter"`` or ``"length"``, a
-     :class:`ValueError` is raised immediately — these are deterministic
-     failures.
-   * Otherwise, the request is retried with exponential backoff.  If all
-     retries are exhausted, a final :class:`ValueError` is stored as
-     ``last_exception``.
+   .. rubric:: Rate Limiting & Retries
 
-   .. rubric:: Retries
-
-   In addition to HTTP 429/5xx retries (same pattern as
-   :class:`OpenAIBackend`), the backend also retries on:
-
-   * :class:`openai.APITimeoutError` — network-level timeout.
-   * :class:`openai.APIConnectionError` — connection refused, DNS
-     resolution failure.
-   * OpenAI error objects that carry a ``code`` attribute.
-
-   .. rubric:: Cache Discount Tracking
-
-   OpenRouter may return a ``cache_discount`` field in the response
-   (accessed via ``model_extra`` since the OpenAI SDK strips unknown
-   fields).  This is logged but not surfaced in :class:`TokenUsage`.
+   Handles HTTP 429 and 500/502/503 with exponential backoff
+   (``wait = 2^attempt`` seconds — 2s, 4s, 8s), up to :attr:`MAX_RETRIES`
+   attempts.  An empty-choices response raises
+   :class:`~core.exceptions.ExternalServiceError` immediately (a
+   deterministic guard failure — retrying cannot help).  Other errors
+   raise immediately; if all retries are exhausted, :class:`RuntimeError`
+   is raised.  All retry and error events are logged with structured
+   context (attempt, status code, wait time).
 
    Usage::
 
-       backend = OpenRouterBackend(
-           api_key="sk-or-...",
-           model="openai/gpt-4o",
+       backend = OpenAILikeBackend(
+           base_url="http://localhost:8000/v1",  # e.g. self-hosted vLLM
+           api_key="...",  # optional — omit for endpoints without auth
+           model="meta/llama-3.1-8b-instruct",
        )
        response = await backend.chat([
-           {"role": "user", "content": "Hello via OpenRouter!"},
+           {"role": "user", "content": "Hello via my own endpoint!"},
        ])
        print(response.content)
-
 
 Auto-Registration
 ~~~~~~~~~~~~~~~~~
@@ -1090,9 +1079,9 @@ The following registrations occur at the bottom of
 
    LLMBackendRegistry.register("ollama", OllamaBackend)
    LLMBackendRegistry.register("openai", OpenAIBackend)
+   LLMBackendRegistry.register("openai_like", OpenAILikeBackend)
    LLMBackendRegistry.register("azure", AzureBackend)
    LLMBackendRegistry.register("anthropic", AnthropicBackend)
-   LLMBackendRegistry.register("openrouter", OpenRouterBackend)
 
 The import chain is deliberately lazy:
 
@@ -1173,12 +1162,15 @@ Provider               Config key          Constructor parameter
 OpenAI                 ``openai_api_key``  ``api_key``
 Azure                  ``azure_api_key``   ``api_key``
 Anthropic              ``anthropic_api_key`` ``api_key``
-OpenRouter             ``api_key``         ``api_key``
-Ollama                 *(none)*            *(none)*
+OpenAI-like            ``llm_base_url``    ``base_url``
+                       ``llm_api_key``     (``api_key``,
+                       (optional)          ``model`` optional)
+Ollama                 ``llm_base_url``    ``base_url``
 ====================== =================== ====================
 
-Ollama is the exception — it requires no API key; only a ``base_url``
-pointing to the local instance.
+Ollama requires no API key — only ``llm_base_url`` pointing to the local
+instance.  ``openai_like`` likewise makes ``llm_api_key`` optional:
+endpoints without auth use the backend's ``"not-needed"`` placeholder.
 
 There is **no** env-var fallback anywhere in the LLM backend construction
 pipeline.  If a required key is missing from the config,
@@ -1228,9 +1220,10 @@ Provider-specific caching behaviour:
   Only the system prompt is cached; conversation messages are not.  Cache
   metrics are read from ``cache_read_input_tokens`` and
   ``cache_creation_input_tokens``.
-* **OpenRouter**: Session stickiness (``session_id`` in
-  ``extra_body``) so subsequent requests hit the same upstream cache.
-  Cache metrics are passed through from the underlying provider.
+* **OpenAI-compatible (``openai_like``)**: No caching behaviour of its
+  own — ``cache_config`` is ignored.  Any provider-side caching is the
+  endpoint's; OpenAI-style ``prompt_tokens_details`` are still parsed
+  into :class:`TokenUsage` when present.
 * **Ollama**: No caching support.  Requests proceed normally with a debug
   log message indicating caching was ignored.
 
@@ -1255,7 +1248,7 @@ Each backend manages its own connection:
 | AnthropicBackend | ``anthropic.Async-   | SDK       |
 |                  | Anthropic`` (reusable)| default  |
 +------------------+----------------------+-----------+
-| OpenRouterBackend| ``openai.AsyncOpenAI``| SDK       |
+| OpenAILikeBackend| ``openai.AsyncOpenAI``| SDK       |
 |                  | (reusable, custom    | default   |
 |                  | ``base_url``)        |           |
 +------------------+----------------------+-----------+
@@ -1308,8 +1301,8 @@ Dependency Groups
 
 The LLM backends have optional dependency requirements:
 
-* **OpenAI / Azure / OpenRouter**: Depend on ``openai`` library — bundled
-  with the base ``openzync`` package.
+* **OpenAI / Azure / OpenAI-compatible (``openai_like``)**: Depend on the
+  ``openai`` library — bundled with the base ``openzync`` package.
 * **Anthropic**: Requires the ``anthropic`` library.  Install via::
 
       pip install openzync[llm]
@@ -1403,13 +1396,13 @@ To add a new LLM provider (e.g. Google Gemini, Cohere, Mistral AI):
        class LLMProvider(str, Enum):
            OLLAMA = "ollama"
            OPENAI = "openai"
+           OPENAI_LIKE = "openai_like"
            AZURE = "azure"
            ANTHROPIC = "anthropic"
            GEMINI = "gemini"  # new
 
    If you skip this step, the provider will still work via the registry but
-   will not have an enum member — this was the original state of OpenRouter
-   before ``OPENROUTER`` was added to the enum in v0.6.0.
+   will not have an enum member.
 
 5. **Check optional dependencies** — if the new provider requires a
    third-party SDK, make sure the import is inside the constructor

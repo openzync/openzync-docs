@@ -96,7 +96,7 @@ The config schema (``schemas.platform_config.PlatformConfigBase``) covers:
 
 * **LLM**: ``llm_backend``, ``llm_model``, ``llm_temperature``,
   ``llm_max_tokens``, and provider API keys (OpenAI, Azure, Anthropic,
-  OpenRouter, Ollama).
+  any OpenAI-compatible endpoint, Ollama).
 * **Embeddings**: ``embedding_backend``, ``embedding_model``, ``embedding_dim``.
 * **Graph**: ``graph_backend`` (default ``surrealdb``), ``graph_search_type``,
   ``graph_max_traversal_depth``, and SurrealDB connection details.
@@ -1481,12 +1481,13 @@ Key Schemas
    **LLM fields**:
 
    * ``llm_backend`` (``str | None``) — LLM provider (ollama, openai, azure,
-     anthropic, openrouter).
+     anthropic, openai_like).
    * ``llm_model`` (``str | None``) — Model name/tag for the LLM backend.
    * ``llm_temperature`` (``float | None``, 0.0–2.0) — LLM sampling temperature.
    * ``llm_max_tokens`` (``int | None``, ge=1) — Maximum tokens in response.
-   * ``openai_api_key``, ``openrouter_api_key``, ``azure_openai_endpoint``,
-     ``azure_openai_key``, ``anthropic_api_key``, ``ollama_base_url``.
+   * ``llm_api_key`` (shared credential; Azure key when backend is azure),
+     ``llm_base_url`` (ollama/openai_like base URL; Azure endpoint URL),
+     ``azure_deployment`` (azure only).
 
    **Embeddings fields**:
 

@@ -356,7 +356,8 @@ Current State vs Target Architecture
 - Single FastAPI process, single PostgreSQL, single Redis
 - ARQ workers in a separate container
 - 3 graph backends (PostgreSQL, FalkorDB, SurrealDB)
-- 5 LLM providers (OpenAI, Anthropic, Azure, OpenRouter, Ollama)
+- 5 LLM providers (OpenAI, Anthropic, Azure, any OpenAI-compatible endpoint
+  via ``openai_like``, Ollama)
 - 1 reranker implementation (sentence-transformers)
 - 1 community detection algorithm (Label Propagation)
 - Python SDK, MCP server, Next.js frontend, Sphinx docs

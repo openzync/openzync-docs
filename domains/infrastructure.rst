@@ -1012,7 +1012,7 @@ origins, and OTLP endpoint.
 ``secret.yaml`` — conditionally creates a Secret for sensitive values (set
 via ``.Values.secrets.*``):
 ``OZ_DATABASE_URL``, ``OZ_REDIS_URL``, ``OZ_FALKORDB_URL``, ``OZ_SECRET_KEY``,
-``OPENAI_API_KEY``, ``OPENROUTER_API_KEY``, ``ANTHROPIC_API_KEY``.
+``OPENAI_API_KEY``, ``ANTHROPIC_API_KEY``.
 
 ``deployment-api.yaml`` — api Deployment with:
 * ConfigMap and optional Secret injected as environment.

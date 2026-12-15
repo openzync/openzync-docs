@@ -19,11 +19,12 @@ application and your data, providing:
 - **Multi-tenant isolation** — organizations, projects, and users are fully
   isolated at the data layer.  See :doc:`/domains/auth` for the auth and org
   model.
-- **Pluggable LLM backends** — OpenAI, Anthropic, Azure OpenAI, OpenRouter,
-  and local Ollama.  See :doc:`/domains/llm` for the strategy/registry pattern.
+- **Pluggable LLM backends** — OpenAI, Anthropic, Azure OpenAI, any
+  OpenAI-compatible endpoint (via ``openai_like``), and local Ollama.  See
+  :doc:`/domains/llm` for the strategy/registry pattern.
 - **Prompt caching** — provider-side caching for Anthropic (``cache_control``
-  markers), OpenAI/Azure (automatic prefix caching), and OpenRouter (session
-  stickiness).  Configurable per-user via system settings.
+  markers) and OpenAI/Azure (automatic prefix caching).  Configurable
+  per-user via system settings.
 - **PII detection & redaction** — automatic identification and redaction of
   personally identifiable information before storage.
 - **Idempotency** — all ingestion and mutation endpoints support idempotency
@@ -127,8 +128,8 @@ Tech stack
    * - **Cache / Queue**
      - Redis 7+ with hiredis, ARQ for async job queues
    * - **LLM backends**
-     - OpenAI, Anthropic, Azure OpenAI, OpenRouter, Ollama via pluggable
-       strategy/registry pattern
+     - OpenAI, Anthropic, Azure OpenAI, any OpenAI-compatible endpoint via
+       ``openai_like``, Ollama via pluggable strategy/registry pattern
    * - **Graph backends**
      - PostgreSQL-native, FalkorDB, SurrealDB (pluggable via
        :doc:`/domains/graph_backends`)
