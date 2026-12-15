@@ -248,7 +248,7 @@ When a client requests context for an LLM prompt, the system performs a
     │      RRF_K=60)                               │
     │                                              │
     │   4. Optional: Cross-encoder reranker        │
-    │      (sentence-transformers or Cohere)       │
+    │      (sentence-transformers)                   │
     │                                              │
     │   5. ContextFormatter formats results        │
     │      (text or JSON mode)                     │
@@ -398,7 +398,7 @@ Current State vs Target Architecture
 - ARQ workers in a separate container
 - 3 graph backends (PostgreSQL, FalkorDB, SurrealDB)
 - 5 LLM providers (OpenAI, Anthropic, Azure, OpenRouter, Ollama)
-- 1 reranker implementation (sentence-transformers + Cohere)
+- 1 reranker implementation (sentence-transformers)
 - 1 community detection algorithm (Label Propagation)
 - Python SDK, MCP server, Next.js frontend, Sphinx docs
 

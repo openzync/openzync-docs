@@ -48,6 +48,7 @@ production LLM applications.
    :caption: API & Workers
 
    domains/api_layer
+   errors
    domains/workers
 
 .. toctree::

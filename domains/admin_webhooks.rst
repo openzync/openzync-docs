@@ -100,7 +100,7 @@ The config schema (``schemas.platform_config.PlatformConfigBase``) covers:
   ``graph_max_traversal_depth``, and SurrealDB connection details.
 * **Behaviour**: ``context_cache_ttl``, ``audit_log_response_body``.
 * **Re-ranker**: ``reranker_backend``, ``reranker_model``, ``reranker_top_k``,
-  ``reranker_top_n``, ``cohere_api_key``.
+  ``reranker_top_n``.
 
 On config update (``PATCH`` / ``PUT``), the cache is invalidated inline.
 Invalidation failures are logged at ERROR but do not fail the operation
@@ -1506,7 +1506,7 @@ Key Schemas
    **Re-ranker fields**:
 
    * ``reranker_backend``, ``reranker_model``, ``reranker_top_k`` (10–200),
-     ``reranker_top_n`` (1–100), ``cohere_api_key``.
+     ``reranker_top_n`` (1–100).
 
    Helper methods:
 

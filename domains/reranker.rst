@@ -34,7 +34,7 @@ Reranker Abstraction
 Module: ``packages.reranker``
 
 The reranker package provides an abstract interface for cross-encoder
-re-ranking together with two concrete backends and a config-driven factory.
+re-ranking together with a concrete backend and a config-driven factory.
 
 Position in the retrieval pipeline::
 
@@ -70,16 +70,12 @@ Optional Dependencies
     # Local cross-encoder model (sentence-transformers)
     pip install openzync[reranker]
 
-    # Cohere Rerank API
-    pip install openzync[cohere]
-
-Both extras are declared in ``pyproject.toml``:
+The extra is declared in ``pyproject.toml``:
 
 .. code-block:: toml
 
     [project.optional-dependencies]
     reranker = ["sentence-transformers>=3.0.0"]
-    cohere = ["cohere>=5.0.0"]
 
 The factory silently returns ``None`` when a backend's dependencies are not
 installed, allowing graceful fallback to RRF-only scoring.
@@ -132,7 +128,7 @@ and must implement two abstract members:
 
       Human-readable backend identifier for Prometheus metric labels and
       structured log events.  Concrete implementations return values like
-      ``"sentence_transformers"`` or ``"cohere"``.
+      ``"sentence_transformers"``.
 
    .. py:method:: rerank(query, candidates, top_n=10)
 
@@ -145,9 +141,8 @@ and must implement two abstract members:
                 descending, truncated to ``top_n``.
       :rtype: list[dict]
 
-      The contract is identical across all backends — a caller can swap
-      ``SentenceTransformersReranker`` for ``CohereReranker`` without any
-      other code change.
+      Callers depend only on this interface, so the concrete backend can
+      be swapped without any caller code change.
 
 Input/output contract
 ~~~~~~~~~~~~~~~~~~~~~
@@ -235,61 +230,6 @@ Usage example::
     # "3" is excluded (score 0.0, pushed below top_n)
 
 
-
-Implementation — CohereReranker
--------------------------------
-
-Module: ``packages.reranker.cohere``
-
-.. automodule:: packages.reranker.cohere
-   :members: CohereReranker
-   :show-inheritance:
-   :exclude-members: __init__
-
-A remote API reranker using the Cohere Rerank endpoint.
-Default model: ``rerank-english-v3.0``.
-
-Key behavioural details:
-
-* **Lazy client**: the ``cohere.Client`` is created on first use via
-  :meth:`CohereReranker._ensure_client`, not in ``__init__``.
-
-* **Synchronous SDK off the event loop**: the Cohere Python SDK is
-  synchronous; every API call is wrapped in ``loop.run_in_executor()``
-  to avoid blocking the event loop.
-
-* **Result mapping**: Cohere returns results by index; the impl maps
-  ``response.results[i].relevance_score`` back to the original candidate
-  by position.  Candidates without content are never sent to the API and
-  receive a score of ``0.0``.
-
-* **Client configuration**: timeout is 30 s, max retries is 2 (configured
-  at ``cohere.Client`` construction).
-
-* **Graceful import failure**: if ``cohere`` is not installed,
-  ``_ensure_client`` raises ``ImportError`` with a hint to
-  ``pip install openzync[cohere]``.
-
-Usage example::
-
-    from packages.reranker import CohereReranker
-
-    reranker = CohereReranker(
-        api_key="your-cohere-api-key",
-        model_name="rerank-english-v3.0",
-    )
-
-    reranked = await reranker.rerank(
-        query="machine learning frameworks",
-        candidates=[
-            {"id": "a1", "content": "PyTorch is an open-source ML framework."},
-            {"id": "b2", "content": "Paris is the capital of France."},
-        ],
-        top_n=1,
-    )
-    # reranked = [{"id": "a1", "content": "...", "reranker_score": 0.98}]
-
-
 Config-Driven Factory — ``packages.reranker.factory``
 ------------------------------------------------------
 
@@ -320,12 +260,11 @@ The factory inspects these fields from
      - Type
      - Purpose
    * - ``reranker_backend``
-     - ``str | None``
-     - Selector: ``"sentence_transformers"``, ``"cohere"``, or ``None``
-       (disabled).
+     - ``Literal | None``
+     - Selector: ``"sentence_transformers"`` or ``None`` (disabled).
    * - ``reranker_model``
      - ``str | None``
-     - Model override; defaults to each backend's ``DEFAULT_MODEL`` when
+     - Model override; defaults to the backend's ``DEFAULT_MODEL`` when
        unset.
    * - ``reranker_top_k``
      - ``int | None``
@@ -333,9 +272,6 @@ The factory inspects these fields from
    * - ``reranker_top_n``
      - ``int | None``
      - Final result count after re-ranking (default 10).
-   * - ``cohere_api_key``
-     - ``str | None``
-     - Required when ``reranker_backend == "cohere"``.
 
 If the backend is ``None``, empty, unknown, or its dependencies are
 missing, the factory returns ``None`` — the caller falls back to
@@ -346,8 +282,8 @@ RRF-only scoring.
 When the reranker is active, the
 :class:`~services.hybrid_retriever.HybridRetriever` records latency via
 ``reranker_latency_seconds`` with a ``backend`` label set to the
-reranker's ``backend_name`` (``"sentence_transformers"`` or
-``"cohere"``).  Failures propagate as a
+reranker's ``backend_name`` (``"sentence_transformers"``).
+Failures propagate as a
 :class:`~core.exceptions.SearchLegFailedError` with ``leg_name="reranker"``.
 
 .. rubric:: Score precedence in context assembly

@@ -1955,6 +1955,8 @@ Error handling follows the **zero-fallback discipline**: infrastructure
 failures (cache, database, graph backend) always propagate as exceptions.
 They are never silently swallowed.
 
+For every error code, see the :doc:`API Error Catalog </errors>`.
+
 .. code-block:: python
 
    # ✅ Correct — let it raise
