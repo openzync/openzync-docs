@@ -73,20 +73,14 @@ ASGI Entry Point
 
    uvicorn services.api.asgi:app --host 0.0.0.0 --port 8000
 
-Before the application is created, ``asgi.py`` performs a **fail-fast OpenBao
-bootstrap**:
+Before the application is created, ``asgi.py`` performs a **fail-fast env
+Settings load**: it calls :func:`core.config.get_settings`, which builds the
+singleton from ``OZ_*`` env vars and raises ``ValidationError`` when a
+required var (``OZ_SECRET_KEY``, ``OZ_DATABASE_URL``) is missing — uvicorn
+never starts without valid config.
 
-#. Connects to OpenBao using ``BootstrapSettings`` (read from environment
-   variables ``OZ_OPENBAO_ADDR``, ``OZ_OPENBAO_ROLE_ID``,
-   ``OZ_OPENBAO_SECRET_ID``).
-#. Loads all system settings from OpenBao KV under the ``system/`` namespace
-   via :func:`init_settings`.
-#. If OpenBao is unreachable, the process exits immediately — the container
-   orchestrator (Docker/K8s) handles restart.
-
-After bootstrap, it applies a monkey-patch for a FastAPI 0.115.x regression
-(``is_body_allowed_for_status_code`` with ``-> None`` annotations), then
-imports and calls ``create_app()``.
+It then imports ``create_app`` from ``services.api.main`` and calls it to
+build the application.
 
 Application Factory
 ===================
@@ -94,7 +88,7 @@ Application Factory
 :func:`create_app` in :file:`services/api/main.py` builds the complete
 application in this order:
 
-1. **Load settings** from the OpenBao-populated singleton.
+1. **Load settings** via :func:`get_settings` (``OZ_*`` env singleton).
 2. **Configure logging** via :func:`setup_logging` (structlog-based).
 3. **Register lifespan** — the :func:`lifespan` async context manager handles
    startup and shutdown of all infrastructure connections.
@@ -134,15 +128,12 @@ initialises these infrastructure components:
    * - **FalkorDB client**
      - :class:`BlockingConnectionPool` from URL (optional, graceful skip)
      - ``falkordb_client``
-   * - **OpenBao client**
-     - Persistent :class:`OpenBaoClient` for runtime org-config lookups
-     - ``openbao_client``
 
 Lifespan — Shutdown
 ===================
 
-Shutdown happens in reverse order: FalkorDB → OpenBao → SurrealDB → ARQ →
-Redis → PostgreSQL.
+Shutdown happens in reverse order: FalkorDB → SurrealDB → ARQ → Redis →
+PostgreSQL.
 
 Exception Handlers
 ==================
@@ -327,7 +318,7 @@ CORSMiddleware
 .. module:: fastapi.middleware.cors
 
 Built-in FastAPI middleware. Configured from ``settings.CORS_ORIGINS``
-(comma-separated string from OpenBao).
+(comma-separated string from the ``OZ_CORS_ORIGINS`` env var).
 
 .. code-block:: python
 
@@ -1604,9 +1595,9 @@ Org Config Dependency
        user_id: str = Depends(require_user_id),
    ) -> PlatformConfigBase:
 
-Fetches per-user configuration from Redis cache (fast path) or OpenBao KV
-(authoritative slow path). Every field may be ``None`` — there is no env-var
-fallback.
+Fetches per-user configuration from Redis cache (fast path) or
+``users.config_override`` (authoritative slow path). Every field may be
+``None`` — there is no env-var fallback.
 
 Email Dependency
 ================
@@ -1795,22 +1786,17 @@ Configuration
 
 :file:`core/config.py`
 
-Two settings classes:
+One settings class:
 
-- **:class:`BootstrapSettings`** — Pydantic ``BaseSettings`` read from
-  environment variables only (``OZ_OPENBAO_ADDR``, ``OZ_OPENBAO_ROLE_ID``,
-  ``OZ_OPENBAO_SECRET_ID``). No ``.env`` file fallback. Used to reach OpenBao
-  for the first time.
+- **:class:`Settings`** — Pydantic ``BaseSettings`` read from ``OZ_*`` env
+  vars (``.env`` via ``env_file``). Singleton created lazily on first
+  :func:`get_settings` call; missing required vars fail fast at startup.
+  ``SECRET_KEY_PREVIOUS`` is decrypt-only for the rotation window. See
+  :ref:`configuration-and-secrets`.
 
-- **:class:`Settings`** — Pydantic ``BaseModel`` populated from OpenBao KV
-  (``system/`` namespace) at startup. Not available until
-  :func:`init_settings` has been called. Singleton accessed via
-  :func:`get_settings`.
-
-Settings include: ``DATABASE_URL``, ``REDIS_URL``, ``SECRET_KEY``,
-``WEBHOOK_SIGNING_SECRET``, JWT TTLs, CORS origins, FalkorDB config,
-prompt caching toggles, SMTP config, rate-limit defaults, and environment
-metadata.
+Settings include: ``DATABASE_URL``, ``REDIS_URL``, ``SECRET_KEY``, JWT TTLs,
+CORS origins, FalkorDB config, prompt caching toggles, SMTP config,
+rate-limit defaults, and environment metadata.
 
 Database
 ========

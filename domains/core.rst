@@ -9,14 +9,17 @@ Core Infrastructure
    import ...`` from the monolith's Python path.
 
    The ``core/`` package provides shared infrastructure: configuration loading
-   (exclusively from OpenBao), async database sessions, Redis connections, ARQ
-   background workers, a domain exception hierarchy, structured logging, secrets
-   management, cursor-based pagination, prompt template manifests, and per-user
-   configuration resolution.
+   (from ``OZ_*`` environment variables and per-user database rows), async
+   database sessions, Redis connections, ARQ background workers, a domain
+   exception hierarchy, structured logging, local symmetric encryption of
+   webhook secrets, cursor-based pagination, prompt template manifests, and
+   per-user configuration resolution.
 
-   **Design principle**: zero env-var fallback for runtime secrets.  If OpenBao
-   is unreachable at startup, the process fails fast with a clear error.
-   Infrastructure failures always propagate as HTTP 503 — no silent degradation.
+   **Design principle**: runtime ``Settings`` fail fast on missing required
+   ``OZ_*`` env vars; per-user/platform config fields have no env-var
+   fallback and live in the database.  Infrastructure failures always
+   propagate as HTTP 503 — no silent degradation.  See
+   :ref:`core-configuration-secrets`.
 
 .. contents:: Sections
    :local:
@@ -24,82 +27,20 @@ Core Infrastructure
    :class: this-will-duplicate-information-and-it-is-still-useful-here
 
 
+.. _core-configuration-secrets:
+
 Configuration System
 --------------------
 
 Module: ``core.config``
 
-Two configuration models live in this module.  :class:`BootstrapSettings` is a
-Pydantic ``BaseSettings`` that reads *only* from real environment variables
-(no ``.env`` file) to reach OpenBao for the first time.
-:class:`Settings` is a Pydantic ``BaseModel`` loaded from OpenBao KV at
-startup via :func:`init_settings` (re-exported from
-:mod:`core.openbao_settings`).  There is **no** module-level instantiation at
-import time — the singleton is populated by :func:`init_settings` and accessed
-via :func:`get_settings` or the backward-compatible ``from core.config import
-settings`` pattern (resolved via ``__getattr__``).
-
-
-BootstrapSettings
-~~~~~~~~~~~~~~~~~
-
-.. class:: BootstrapSettings()
-
-   Minimal settings needed to reach OpenBao for the first time.  These values
-   are read from **actual environment variables only** — there is no ``.env``
-   file fallback.  They are never stored in OpenBao itself; they bootstrap the
-   connection.
-
-   In production, inject these via Docker environment variables, Kubernetes
-   Secrets, or your infrastructure's secrets manager.
-
-   The model is frozen (``frozen=True``) and ignores extra fields.
-
-   .. attribute:: OPENBAO_ADDR
-
-      :type: str
-      :default: ``"http://localhost:8200"``
-
-      OpenBao server URL.  Read from ``OZ_OPENBAO_ADDR``
-      (``validation_alias``).
-
-   .. attribute:: OPENBAO_ROLE_ID
-
-      :type: str
-
-      AppRole RoleID for OpenBao authentication.  Read from
-      ``OZ_OPENBAO_ROLE_ID``.
-
-   .. attribute:: OPENBAO_SECRET_ID
-
-      :type: str
-
-      AppRole SecretID for OpenBao authentication.  Read from
-      ``OZ_OPENBAO_SECRET_ID``.
-
-   .. attribute:: OPENBAO_WORKER_ROLE_ID
-
-      :type: str | None
-      :default: ``None``
-
-      Optional worker-specific AppRole RoleID.  Read from
-      ``OZ_OPENBAO_WORKER_ROLE_ID``.
-
-   .. attribute:: OPENBAO_WORKER_SECRET_ID
-
-      :type: str | None
-      :default: ``None``
-
-      Optional worker-specific AppRole SecretID.  Read from
-      ``OZ_OPENBAO_WORKER_SECRET_ID``.
-
-   Usage::
-
-       from core.config import BootstrapSettings
-
-       bootstrap = BootstrapSettings()
-       # bootstrap.OPENBAO_ADDR == "http://vault.example.com:8200"
-       # (set via env var OZ_OPENBAO_ADDR)
+:class:`Settings` is a Pydantic ``BaseSettings`` read from ``OZ_*``
+environment variables (``.env`` via ``env_file``).  The singleton is created
+lazily on the first :func:`get_settings` call and fails fast when a required
+var such as ``OZ_SECRET_KEY`` (min 32 chars) or ``OZ_DATABASE_URL`` is
+missing.  ``from core.config import settings`` is resolved lazily via
+``__getattr__``.  See :ref:`configuration-and-secrets` for the full model
+(local encryption, per-user/system config resolution).
 
 
 Settings
@@ -108,14 +49,10 @@ Settings
 .. class:: Settings()
 
    Single source of truth for all OpenZync system configuration.  Values are
-   loaded from OpenBao KV (``system/`` namespace) at startup via
-   :func:`init_settings`.  An instance is created **once** and exposed through
-   :func:`get_settings`.  Do **not** instantiate ``Settings`` manually.
-
-   Secrets (``DATABASE_URL``, ``REDIS_URL``, ``SECRET_KEY``,
-   ``WEBHOOK_SIGNING_SECRET``) have **no defaults** — they must be present in
-   OpenBao.  Non-sensitive tunables have sensible defaults that can be
-   overridden in OpenBao.
+   read from ``OZ_*`` environment variables.  ``DATABASE_URL``, ``REDIS_URL``
+   and ``SECRET_KEY`` have **no defaults** — the process fails fast at
+   startup when they are missing.  Non-sensitive tunables have sensible
+   defaults overridable via env.
 
    Per-user configuration (LLM, embeddings, graph, behaviour) is **not** stored
    here — use :func:`core.platform_config.get_platform_config` for those values.
@@ -147,17 +84,16 @@ Settings
       :required: True
       :min_length: 32
 
-      Secret key used for signing JWTs and other cryptographic operations.
-      Must be at least 32 characters in production.
+      Secret key used for signing JWTs and deriving encryption subkeys
+      (see ``core.crypto``).  Must be at least 32 characters.
 
-   .. attribute:: WEBHOOK_SIGNING_SECRET
+   .. attribute:: SECRET_KEY_PREVIOUS
 
-      :type: str
-      :required: True
-      :min_length: 32
+      :type: str | None
+      :default: ``None``
 
-      Secret key for HMAC-SHA256 webhook signing.  Consumers use this to
-      verify webhook authenticity.
+      Previous ``OZ_SECRET_KEY`` value — decrypt-only, for the rotation
+      window.  Never used for encryption.
 
    .. rubric:: Metrics / Observability
 
@@ -368,29 +304,21 @@ Settings
       :type v: str
       :rtype: str
 
-      Validate cache TTL, falling back to ``"5m"`` on invalid input.  OpenBao
-      KV has no schema enforcement — a manual ``bao kv put`` could write any
-      value.  Rather than crashing on a Pydantic ``ValidationError``, we
-      silently fall back.
+      Validate cache TTL, falling back to ``"5m"`` on invalid input — env
+      values arrive as unvalidated strings, so a typo degrades to the
+      default instead of crashing boot on a ``ValidationError``.
 
 
 Singleton accessors
 ~~~~~~~~~~~~~~~~~~~
 
-.. function:: set_settings(settings)
-
-   :param settings: A fully-populated :class:`Settings` instance from OpenBao.
-   :type settings: Settings
-
-   Store the :class:`Settings` singleton (called once by
-   :func:`init_settings`).
-
 .. function:: get_settings()
 
    :rtype: Settings
-   :raises RuntimeError: If :func:`init_settings` has not been called yet.
+   :raises ValidationError: If required ``OZ_*`` env vars are missing or
+       invalid (fail-fast at startup).
 
-   Return the initialised :class:`Settings` singleton.
+   Return the ``Settings`` singleton, creating it from env on first call.
 
 .. function:: __getattr__(name)
 
@@ -400,39 +328,16 @@ Singleton accessors
    :raises AttributeError: If the name is not recognised.
 
    Resolve ``settings`` lazily through the singleton accessor.  Enables the
-   backward-compatible ``from core.config import settings`` pattern without
-   instantiation at import time.
-
-.. function:: init_settings(client)
-
-   (Re-exported from :mod:`core.openbao_settings` — see
-   :ref:`openbao-settings-label` for full documentation.)
-
+   ``from core.config import settings`` pattern without instantiation at
+   import time.
 
 Real-world usage example::
 
-    from contextlib import asynccontextmanager
-    from fastapi import FastAPI
-    from core.openbao import OpenBaoClient
-    from core.config import BootstrapSettings, get_settings, init_settings
+    from core.config import get_settings
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        bootstrap = BootstrapSettings()                        # env vars only
-        async with OpenBaoClient(
-            bootstrap.OPENBAO_ADDR,
-            bootstrap.OPENBAO_ROLE_ID,
-            bootstrap.OPENBAO_SECRET_ID,
-        ) as bao:
-            await init_settings(bao)                           # populates singleton
-
-        settings = get_settings()
-        app.state.db_url = settings.DATABASE_URL               # "postgresql+asyncpg://..."
-        app.state.secret_key = settings.SECRET_KEY             # min 32 chars
-        yield
-
-    app = FastAPI(lifespan=lifespan)
-
+    settings = get_settings()  # created from OZ_* env on first call; fails fast
+    db_url = settings.DATABASE_URL       # postgresql+asyncpg://...
+    secret_key = settings.SECRET_KEY     # min 32 chars
 
 Database Layer
 --------------
@@ -1132,458 +1037,41 @@ Real-world usage — middleware::
     #    "level": "info", "timestamp": "2026-07-15T10:30:00Z"}
 
 
-OpenBao Secrets Integration
----------------------------
 
-OpenBao (a Vault-compatible secrets manager) is the **sole source of truth**
-for all runtime configuration and secrets.  There is no env-var fallback, no
-``.env`` file, and no local defaults for sensitive values.  The integration
-spans four modules:
-
-* :mod:`core.openbao_exceptions` — typed exception hierarchy.
-* :mod:`core.openbao` — async HTTP client with AppRole auth, KV v2, namespace
-  management, and Transit encryption.
-* :mod:`core.openbao_settings` — loads ``Settings`` from OpenBao system
-  namespace.
-* :mod:`core.transit` — high-level encryption manager wrapping the Transit
-  engine.
-
-.. note::
-
-   The directory ``core/secret_store/`` is **planned** but not yet implemented.
-   It will hold a future abstraction layer that caches frequently
-   accessed secrets locally.  At present all secrets are fetched directly
-   from OpenBao on every read.
-
-.. _openbao-exceptions-label:
-
-OpenBao Exception Hierarchy
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Module: ``core.openbao_exceptions``
-
-.. class:: OpenBaoError(message="", \*, status_code=None)
-
-   :param str message: Human-readable error description.
-   :param status_code: Optional HTTP status code from the OpenBao API.
-   :type status_code: int | None
-
-   Base exception for all OpenBao-related errors.
-
-.. class:: OpenBaoConnectionError
-
-   OpenBao is unreachable, or a network-level error occurred.  Raised when:
-
-   * The OpenBao server is down or unreachable.
-   * The REST API returns a 5xx status.
-   * A request times out.
-
-.. class:: OpenBaoAuthError
-
-   Authentication or authorization failure.  Raised when:
-
-   * AppRole login fails (wrong ``role_id`` / ``secret_id``).
-   * The client token is expired or invalid.
-   * The token lacks sufficient ACL permissions (HTTP 403).
-
-.. class:: OpenBaoSecretNotFoundError
-
-   The requested secret path does not exist.  Raised when:
-
-   * A KV read targets a key that does not exist (HTTP 404).
-   * A KV list targets an empty or non-existent prefix.
-
-.. class:: OpenBaoNamespaceError
-
-   Namespace operation failed.  Raised when:
-
-   * Namespace creation fails due to naming conflicts.
-   * Operations within a namespace fail (HTTP 412).
-
-.. class:: OpenBaoRateLimitError
-
-   OpenBao returned HTTP 429 — too many requests.  Callers should retry with
-   exponential backoff.
-
-.. _openbao-client-label:
-
-OpenBao Client
-~~~~~~~~~~~~~~
-
-Module: ``core.openbao``
-
-.. class:: OpenBaoClient(addr, role_id, secret_id, \*, timeout=10.0)
-
-   :param str addr: OpenBao server URL (e.g. ``http://localhost:8200``).
-   :param str role_id: AppRole RoleID for authentication.
-   :param str secret_id: AppRole SecretID for authentication.
-   :param timeout: HTTP request timeout in seconds (default 10).
-   :type timeout: float
-
-   Async HTTP client for the OpenBao secrets-management API.  Authenticates
-   via AppRole and exposes methods for KV v2 operations, namespace management,
-   system- and user-level config read/write, and Transit engine operations.
-
-   **Must** be used as an async context manager::
-
-       async with OpenBaoClient(addr, role_id, secret_id) as bao:
-           data = await bao.read_system_config()
-
-   .. rubric:: Authentication (internal)
-
-   .. method:: _authenticate()
-
-      POST ``/v1/auth/approle/login`` with ``role_id`` and ``secret_id``
-      and stores the returned ``client_token`` for all subsequent requests.
-      Token expiry is tracked via monotonic time; automatic re-authentication
-      occurs at 80% of TTL.
-
-   .. rubric:: KV v2 Operations (internal)
-
-   .. method:: _kv_read(path, namespace=None, \*, include_meta=False)
-
-      :param str path: Full KV path (e.g. ``config/data/database_url``).
-      :param namespace: Optional namespace.
-      :type namespace: str | None
-      :param bool include_meta: If ``True``, also return the version number
-          as a second element for CAS-aware writes.
-      :rtype: dict[str, Any] | tuple[dict[str, Any], int]
-
-      Read a secret from a KV v2 engine.
-
-   .. method:: _kv_write(path, data, namespace=None, \*, cas_version=None)
-
-      :param str path: Full KV path (e.g. ``config/data/database_url``).
-      :param dict[str, Any] data: The secret data to persist.
-      :param namespace: Optional namespace.
-      :type namespace: str | None
-      :param cas_version: If set, the write only succeeds if the current
-          version matches (Compare-And-Swap).
-      :type cas_version: int | None
-
-      Write a secret to a KV v2 engine.
-
-   .. method:: _kv_list(path, namespace=None)
-
-      :param str path: Full KV metadata path (e.g. ``config/metadata/``).
-      :param namespace: Optional namespace.
-      :type namespace: str | None
-      :rtype: list[str]
-
-      List secret keys at a KV v2 metadata path.
-
-   .. method:: _kv_delete(path, namespace=None)
-
-      :param str path: Full KV path (e.g. ``config/data/database_url``).
-      :param namespace: Optional namespace.
-      :type namespace: str | None
-
-      Delete a secret from a KV v2 engine.
-
-   .. rubric:: Namespace Management
-
-   .. method:: create_namespace(name)
-
-      :param str name: Namespace name (e.g. ``org_<uuid>``).
-      :raises OpenBaoConnectionError: On network errors.
-      :raises OpenBaoAuthError: On 401/403.
-
-      Create a new OpenBao namespace.  If the namespace already exists, the
-      operation is silently ignored (HTTP 400 with ``"already exists"`` is
-      treated as a no-op).
-
-   .. method:: delete_namespace(name)
-
-      :param str name: Namespace name to delete.
-      :raises OpenBaoSecretNotFoundError: If the namespace does not exist.
-
-   .. method:: enable_kv_v2(mount_path, namespace=None)
-
-      :param str mount_path: Mount path (e.g. ``config``).
-      :param namespace: Optional namespace to operate in.
-      :type namespace: str | None
-      :raises OpenBaoConnectionError: On network errors.
-      :raises OpenBaoAuthError: On 401/403.
-
-      Enable the KV v2 secrets engine at the given mount path.  If the mount
-      already exists, the operation is silently ignored.
-
-   .. rubric:: System Configuration
-
-   .. method:: read_system_config()
-
-      :rtype: dict[str, Any]
-
-      Read system config from the combined secret at
-      ``config/data/system`` in the ``system/`` namespace.  Returns an
-      empty dict if no system secret exists yet::
-
-          raw = await bao.read_system_config()
-          # {"database_url": "postgresql+asyncpg://...", ...}
-
-   .. method:: write_system_config(config)
-
-      :param dict[str, Any] config: Flat dict of key/value pairs to merge
-          into the system secret.
-      :raises OpenBaoError: If CAS version has changed (write conflict).
-
-      Write system config as a single combined secret.  Uses CAS-aware
-      read-modify-write so that concurrent writers do not silently clobber
-      each other's keys.
-
-   .. rubric:: Organisation Configuration
-
-   .. method:: read_platform_config(user_id)
-
-      :param UUID user_id: Organisation UUID.
-      :rtype: dict[str, Any]
-
-      Read all configuration keys for an organisation from its own namespace.
-      Returns an empty dict if no config exists yet.
-
-   .. method:: write_platform_config(user_id, config)
-
-      :param UUID user_id: Organisation UUID.
-      :param dict[str, Any] config: Flat dict of key/value pairs.  ``None``
-          values trigger deletion of the corresponding secret.
-
-      Write organisation-level configuration key/value pairs.  Ensures the
-      org namespace and KV engine exist (idempotent, one-time cost per org).
-
-   .. method:: create_org_namespace(user_id)
-
-      :param UUID user_id: Organisation UUID.
-
-      Bootstrap a namespace for a new organisation.  Creates the
-      ``org_<uuid>`` namespace and enables a KV v2 secrets engine at
-      ``config/`` inside it.  Both operations are idempotent.
-
-   .. method:: delete_org_namespace(user_id)
-
-      :param UUID user_id: Organisation UUID.
-
-      Tear down the namespace for an organisation, deleting all secrets
-      within it.
-
-   .. rubric:: Transit Engine (Encryption-as-a-Service)
-
-   .. method:: enable_transit_engine(mount_path="transit")
-
-      :param str mount_path: Mount path for the transit engine.
-
-      Enable the Transit secrets engine.  Idempotent if already mounted.
-
-   .. method:: create_encryption_key(key_name, key_type="aes256-gcm96", mount_path="transit")
-
-      :param str key_name: Name of the encryption key.
-      :param str key_type: Key type (``"aes128-gcm96"``, ``"aes256-gcm96"``,
-          ``"chacha20-poly1305"``, ``"ed25519"``, ``"ecdsa-p256"``).
-      :param str mount_path: Transit engine mount path.
-
-      Create an encryption key.  Idempotent if the key already exists.
-
-   .. method:: encrypt_data(key_name, plaintext, mount_path="transit", context=None)
-
-      :param str key_name: Name of the encryption key.
-      :param str plaintext: Data to encrypt.
-      :param str mount_path: Transit engine mount path.
-      :param context: Optional additional authenticated data (AAD).  The
-          method base64-encodes this before sending to OpenBao.
-      :type context: str | None
-      :rtype: str
-
-      Encrypt plaintext using the named Transit encryption key.  Returns the
-      OpenBao ciphertext string (includes key version info).
-
-   .. method:: decrypt_data(key_name, ciphertext, mount_path="transit", context=None)
-
-      :param str key_name: Name of the encryption key.
-      :param str ciphertext: Ciphertext as returned by :meth:`encrypt_data`.
-      :param str mount_path: Transit engine mount path.
-      :param context: Optional AAD that was used during encryption.
-      :type context: str | None
-      :rtype: str
-
-      Decrypt ciphertext using the named Transit encryption key.  Returns
-      the decrypted plaintext string.
-
-   .. method:: rotate_encryption_key(key_name, mount_path="transit")
-
-      :param str key_name: Name of the encryption key to rotate.
-      :param str mount_path: Transit engine mount path.
-
-      Rotate the named encryption key.  New data will be encrypted with the
-      new key version; old data can still be decrypted (OpenBao keeps
-      previous key versions).
-
-   .. method:: rewrap_data(key_name, ciphertext, mount_path="transit", context=None)
-
-      :param str key_name: Name of the encryption key.
-      :param str ciphertext: Ciphertext to rewrap.
-      :param str mount_path: Transit engine mount path.
-      :param context: Optional AAD that was used during encryption.
-      :type context: str | None
-      :rtype: str
-
-      Rewrap ciphertext under the latest version of the encryption key.
-      Decrypts then re-encrypts the data without revealing the plaintext to
-      the caller (server-side rewrap).  Useful for key rotation.
-
-Constants
-^^^^^^^^^
-
-.. data:: SYSTEM_NAMESPACE
-
-   :type: str
-   :value: ``"system/"``
-
-   Namespace path where system-level configuration is stored.
-
-.. data:: ORG_NAMESPACE_PREFIX
-
-   :type: str
-   :value: ``"org_"``
-
-   Prefix applied to organisation namespace names.
-
-.. data:: KV_MOUNT
-
-   :type: str
-   :value: ``"config"``
-
-   KV v2 mount path for configuration secrets.
-
-.. data:: SYSTEM_KEY_MAPPING
-
-   :type: dict[str, str]
-
-   Maps OpenBao config key names (snake_case) to ``OZ_`` environment variable
-   names.  Used by :func:`init_settings` to translate the flat OpenBao secret
-   into :class:`Settings` field names.
-
-.. _openbao-settings-label:
-
-Settings Loader
-~~~~~~~~~~~~~~~
-
-Module: ``core.openbao_settings``
-
-.. function:: init_settings(client)
-
-   :param OpenBaoClient client: An authenticated OpenBao client.
-   :rtype: Settings
-
-   Read system secrets from OpenBao and populate the ``Settings`` singleton.
-   Uses :meth:`OpenBaoClient.read_system_config` to fetch the raw key/value
-   pairs, maps OpenBao key names to ``Settings`` field names via
-   :data:`core.openbao.SYSTEM_KEY_MAPPING`, and performs type casting for
-   integer fields.
-
-   The resulting instance is stored as the module-level singleton and can be
-   retrieved with :func:`core.config.get_settings`::
-
-       from core.config import BootstrapSettings
-       from core.openbao import OpenBaoClient
-       from core.openbao_settings import init_settings
-
-       bootstrap = BootstrapSettings()
-       async with OpenBaoClient(
-           bootstrap.OPENBAO_ADDR,
-           bootstrap.OPENBAO_ROLE_ID,
-           bootstrap.OPENBAO_SECRET_ID,
-       ) as bao:
-           settings = await init_settings(bao)
-           # settings.DATABASE_URL, settings.SECRET_KEY, ...
-
-
-Transit Manager
-~~~~~~~~~~~~~~~
-
-Module: ``core.transit``
-
-High-level wrapper around OpenBao Transit encryption with typed
-encrypt/decrypt methods for specific data contexts.
-
-.. class:: TransitManager(bao_client)
-
-   :param OpenBaoClient bao_client: An authenticated OpenBao client.
-
-   .. method:: encrypt_org_api_key(user_id, api_key)
-
-      :param UUID user_id: Organisation UUID (used as AAD context).
-      :param str api_key: The plaintext API key.
-      :rtype: str
-
-   .. method:: decrypt_org_api_key(user_id, ciphertext)
-
-      :param UUID user_id: Organisation UUID (must match the AAD used at
-          encryption).
-      :param str ciphertext: Ciphertext from :meth:`encrypt_org_api_key`.
-      :rtype: str
-
-   .. method:: encrypt_webhook_secret(webhook_id, secret)
-
-      :param UUID webhook_id: Webhook UUID (used as AAD context).
-      :param str secret: The plaintext webhook signing secret.
-      :rtype: str
-
-   .. method:: decrypt_webhook_secret(webhook_id, ciphertext)
-
-      :param UUID webhook_id: Webhook UUID (must match AAD).
-      :param str ciphertext: Ciphertext from :meth:`encrypt_webhook_secret`.
-      :rtype: str
-
-   .. method:: encrypt_pii(user_id, plaintext)
-
-      :param UUID user_id: User UUID (used as AAD context).
-      :param str plaintext: The PII data to encrypt.
-      :rtype: str
-
-   .. method:: decrypt_pii(user_id, ciphertext)
-
-      :param UUID user_id: User UUID (must match AAD).
-      :param str ciphertext: Ciphertext from :meth:`encrypt_pii`.
-      :rtype: str
-
-   .. method:: rotate_all_keys()
-
-      :rtype: dict[str, Any]
-
-      Rotate all known encryption keys.  New data will use new key versions;
-      old data remains decryptable.  Returns a dict mapping key names to
-      outcome messages (``"rotated"`` or ``"failed: <error>"``).
-
-Constants:
-
-.. data:: ORG_API_KEY_KEY
-
-   :type: str
-   :value: ``"org-api-key"``
-
-.. data:: WEBHOOK_SECRET_KEY
-
-   :type: str
-   :value: ``"webhook-secret"``
-
-.. data:: PII_ENCRYPTION_KEY
-
-   :type: str
-   :value: ``"pii-encryption"``
-
-Real-world usage — encrypting an org's LLM API key::
-
-    from core.openbao import OpenBaoClient
-    from core.transit import TransitManager
-
-    async with OpenBaoClient(addr, role_id, secret_id) as bao:
-        transit = TransitManager(bao)
-
-        # Encrypt before storing in DB
-        encrypted = await transit.encrypt_org_api_key(user_id, "sk-...")
-
-        # Decrypt when needed at runtime
-        plaintext = await transit.decrypt_org_api_key(user_id, encrypted)
-
+.. _configuration-and-secrets:
+
+Configuration and secrets
+-------------------------
+
+Runtime settings come from the environment.  :class:`Settings`
+(``core.config``) is a Pydantic ``BaseSettings`` bound to ``OZ_*`` env vars
+(``.env`` via ``env_file``); :func:`get_settings` builds the singleton lazily
+on first call and fails fast when ``OZ_SECRET_KEY`` (min 32 chars) or
+``OZ_DATABASE_URL`` is missing.  ``OZ_SECRET_KEY_PREVIOUS`` is decrypt-only,
+providing the rotation window — new ciphertexts always use the current key.
+Losing ``OZ_SECRET_KEY`` makes stored webhook secrets undecryptable.
+
+Only one encryption purpose exists in the codebase: ``core.crypto`` encrypts
+webhook signing secrets with Fernet under per-purpose subkeys derived via
+HKDF-SHA256 from ``OZ_SECRET_KEY``.  Token format is
+``v1:<purpose>:<token>`` with purpose ``"webhook-secret"`` and AAD = endpoint
+id.  Ciphertexts in the legacy ``vault:``-prefixed format are rejected on
+decrypt — re-create those secrets.
+
+Per-user configuration (LLM, embeddings, graph, behaviour, provider API
+keys) is **not** in ``Settings`` and is **not** encrypted at rest by any code
+path.  ``core.platform_config.get_platform_config(user_id, redis, db)``
+reads the user's ``users.config_override`` JSONB row cache-first (Redis,
+300s TTL) then DB-authoritative, with no env-var fallback for those fields.
+The admin HTTP read (``GET /admin/platform-config``) is gated by
+``configuration:read``; ``GET /v1/me/config`` requires the user's own JWT;
+internal dependency/worker reads are ungated.
+``core.system_config.get_system_config`` reads only the non-secret
+``SYSTEM_CONFIG_WHITELIST`` keys from the platform root row.
+``services.user_config_service.UserConfigService.get_effective_config``
+merges system ⊕ platform ⊕ user layers.  Writes go through
+``UserConfigService.update_override``, which deep-merges a patch into
+``config_override`` and invalidates the cache inline.
 
 Event System
 ------------
@@ -1897,30 +1385,29 @@ the system never needs to know about the file layout.
        new_manifest = load_manifest()  # forces re-read
 
 
+
 Org Config
 ----------
 
 Module: ``core.platform_config``
 
-Per-useranisation configuration resolution — cache-first, OpenBao-authoritative.
-Every request path and background worker that needs user-level settings (LLM,
+Per-user configuration resolution — cache-first, DB-authoritative.  Every
+request path and background worker that needs user-level settings (LLM,
 embeddings, graph, behaviour) should resolve them through this module.
+See :ref:`configuration-and-secrets` for the full model.
 
 **Resolution order:**
 
-1. **Redis cache** (key ``platform_config:{user_id}``, TTL 5 min) — performance
-   optimisation only.  Cache failures are logged at ERROR but the request
-   continues to OpenBao.
-2. **OpenBao KV** (per-user namespace ``org_<uuid>/config/``) — the
-   authoritative source.  OpenBao failures propagate as hard errors.
+1. **Redis cache** (key ``platform_config:{user_id}``, TTL 300s) —
+   performance only.  Cache failures are logged at ERROR and the read
+   continues to the DB.
+2. **``users.config_override`` JSONB** — the authoritative store.  DB
+   failures propagate as hard errors.
 
-There is **no** env-var fallback — if a field is not set in OpenBao it is
+There is **no** env-var fallback — if a field is not set in the DB it is
 returned as ``None`` and the caller decides what to do.
 
-On config update the cache is invalidated inline; invalidation failures are
-logged at ERROR but do not fail the operation (stale cache expires via TTL).
-
-.. data:: ORG_CONFIG_CACHE_TTL
+.. data:: PLATFORM_CONFIG_CACHE_TTL
 
    :type: int
    :value: ``300``
@@ -1934,71 +1421,31 @@ logged at ERROR but do not fail the operation (stale cache expires via TTL).
 
    Redis key prefix for cached platform config.
 
-.. function:: get_platform_config(user_id, redis=None, bao_client=None, \*, skip_cache=False)
+.. function:: get_platform_config(user_id, redis=None, db=None, *, skip_cache=False)
 
-   :param UUID user_id: The organisation UUID.
+   :param UUID user_id: The user UUID.
    :param redis: An optional async Redis client.  When ``None``, caching is
        skipped.
    :type redis: redis.asyncio.Redis | None
-    :param bao_client: An authenticated :class:`OpenBaoClient`.
-       **Required for operation (signature allows None).**
-    :type bao_client: OpenBaoClient | None
+   :param db: Async DB session for the ``users.config_override`` read.
+       Required on a cache miss.
+   :type db: AsyncSession | None
    :param bool skip_cache: If ``True``, bypass cache and always fetch from
-       OpenBao.
+       the DB.
    :rtype: PlatformConfigBase
-   :raises OpenBaoConnectionError: If *bao_client* is ``None``.
+   :raises RuntimeError: If *db* is ``None`` on a cache miss.
 
-   Fetch the stored config for an org: cache → OpenBao.  There is no env-var
-   fallback — every field is returned as stored in OpenBao.  Unset fields are
-   ``None``.
+   Fetch the stored config for a user: cache → DB.  There is no env-var
+   fallback — every field is returned as stored in ``users.config_override``.
+   Unset fields are ``None`` (except ``graph_backend``, which defaults to
+   ``"falkordb"`` when absent)::
 
-   When OpenBao has no config at all for the org, every field in the returned
-   :class:`PlatformConfigBase` is set to ``None`` (Pydantic defaults are **not**
-   applied)::
-
-       config = await get_platform_config(
-           user_id=org.id,
-           redis=redis_client,
-           bao_client=bao_client,
-       )
+       config = await get_platform_config(user_id=user.id, redis=redis_client, db=db)
        api_key = config.llm_api_key  # str | None
 
-.. function:: update_platform_config(user_id, update_data, bao_client, redis=None)
-
-   :param UUID user_id: The organisation UUID.
-   :param update_data: Fields to update.  Can be an
-       :class:`UpdatePlatformConfigRequest` or a plain dict.
-   :type update_data: UpdatePlatformConfigRequest | dict[str, Any]
-   :param OpenBaoClient bao_client: An authenticated OpenBao client.
-   :param redis: An optional async Redis client (for cache invalidation).
-   :type redis: redis.asyncio.Redis | None
-   :rtype: PlatformConfigBase
-
-   Update stored platform config in OpenBao, invalidate cache, return fresh config.
-   Performs a deep merge: provided keys replace existing values.  Keys set to
-   ``None`` are removed from the stored config (returning ``None`` on next
-   read).  OpenBao is the sole authoritative store — there is no database
-   dual-write::
-
-       updated = await update_platform_config(
-           user_id=org.id,
-           update_data={"graph_backend": "falkordb", "llm_api_key": None},
-           bao_client=bao_client,
-           redis=redis_client,
-       )
-       # Returns the freshly stored config after update
-
-.. function:: build_cache_key(user_id)
-
-   :param UUID user_id: The organisation UUID.
-   :rtype: str
-
-   Build the Redis cache key for an org's config, returning a string like
-   ``"platform_config:<uuid>"``::
-
-       key = build_cache_key(org.id)
-       # "platform_config:550e8400-e29b-41d4-a716-446655440000"
-
+Writes go through ``UserConfigService.update_override`` (deep-merge patch
+into ``config_override``; cache invalidation failure aborts the save) —
+see :ref:`configuration-and-secrets`.
 
 Additional Core Infrastructure
 ------------------------------
@@ -2121,16 +1568,18 @@ Design Principles
 
 The ``core/`` package enforces these non-negotiable design rules:
 
-1. **Zero env-var fallback for secrets.**  If OpenBao is unreachable at
-   startup, the process fails fast with :class:`OpenBaoConnectionError`.
+1. **Fail-fast runtime settings.**  Missing required ``OZ_*`` env vars
+   (``OZ_SECRET_KEY``, ``OZ_DATABASE_URL``) abort startup via
+   :func:`get_settings` — never a silent default.
 
 2. **No silent degradation.**  Infrastructure errors
    (:class:`CacheUnavailableError`, :class:`DatabaseUnavailableError`, ...)
    always propagate as HTTP 503 — never swallowed, never served stale data.
 
-3. **OpenBao is the sole source of truth** for both system-level and
-   per-user configuration.  Redis caching is best-effort; OpenBao failures
-   are hard errors.
+3. **Two config planes, no mixing.**  System settings come from ``OZ_*``
+   env vars; per-user/platform fields live in ``users.config_override``
+   (DB-authoritative, Redis-cached) with no env-var fallback.  See
+   :ref:`configuration-and-secrets`.
 
 4. **One-time initialisation.**  :class:`Settings`, :class:`ARQPool`, and
    the :class:`PromptManifest` cache are populated once at startup and

@@ -100,8 +100,6 @@ worker tier:
 
        Repositories --> PG[("PostgreSQL 15<br/>+ pgvector<br/>(primary DB)")]
        Repositories --> Redis[("Redis<br/>(cache + queues)")]
-       Repositories --> Bao["OpenBao<br/>(secrets + config)"]
-
        Redis -->|ARQ job queue| Workers["ARQ Workers<br/>enrichment, webhook delivery,<br/>community detection"]
        Workers --> PG
 
@@ -111,9 +109,9 @@ worker tier:
    dependency direction.  No business logic in routers, no DB queries in services.
 2. **Async throughout** — FastAPI async handlers, async SQLAlchemy sessions,
    async Redis, async ARQ workers.
-3. **Zero env-var fallback** — all runtime configuration and secrets are
-   stored in OpenBao.  The only env vars are the bootstrap credentials
-   needed to reach OpenBao.
+3. **Env settings + DB config** — runtime ``Settings`` come from ``OZ_*``
+   env vars (fail-fast when required vars are missing); per-user/platform
+   fields live in ``users.config_override`` with no env-var fallback.
 4. **Monolith simplicity** — all domains share a single database, a single
    Redis instance, and a single FastAPI process.  No network calls between
    services, no eventual-consistency headaches for synchronous reads.
@@ -277,8 +275,8 @@ OpenZync uses a three-level hierarchy for data isolation:
        Project ||--o{ Session : has
        Project ||--o{ WebhookSubscription : has
 
-- **Organization** — billing and administrative boundary.  Has its own
-  OpenBao namespace for per-user secrets (LLM API keys).
+- **Organization** — billing and administrative boundary.  Per-user config
+  (including LLM API keys) is stored in ``users.config_override``.
 - **User** — belongs to exactly one organization.  Authenticates via JWT
   (dashboard) or API key (programmatic access).
 - **Project** — data isolation boundary.  All memory, graph, and session
@@ -294,56 +292,17 @@ Auth is dual-mode:
 See :doc:`/domains/auth` for details.
 
 
-OpenBao Secrets Architecture
-----------------------------
+Configuration and Secrets
+-------------------------
 
-OpenZync implements a **zero-fallback secrets architecture**:
-
-.. code-block:: text
-
-    Boot sequence:
-    ┌──────────┐    ┌───────────┐    ┌─────────────┐
-    │  .env    │───▶│  OpenBao  │───▶│  AppRole     │
-    │ (seal    │    │  (init +  │    │  (auth +     │
-    │  key)    │    │  unseal)  │    │   policy)    │
-    └──────────┘    └───────────┘    └──────┬──────┘
-                                            │
-                                            ▼
-                                    ┌───────────────┐
-                                    │  OpenBao KV    │
-                                    │  system/config │
-                                    │  ├─ DATABASE_URL│
-                                    │  ├─ SECRET_KEY │
-                                    │  ├─ REDIS_URL  │
-                                    │  └─ ...        │
-                                    └───────────────┘
-                                            │
-                                OpenBao Agent sidecar
-                                    (renders to file)
-                                            │
-                                            ▼
-                                    ┌───────────────┐
-                                    │  api / worker  │
-                                    │  (sources file │
-                                    │   at startup)  │
-                                    └───────────────┘
-
-Key properties:
-
-- **No ``.env`` file** contains runtime secrets.  Only bootstrap credentials
-  (``BAO_STATIC_SEAL_KEY``, ``OZ_OPENBAO_ROLE_ID``, etc.) live in ``.env``.
-- **AppRole authentication** — API and worker each have their own AppRole
-  with least-privilege policies.
-- **Auto-generated credentials** — database passwords are generated at
-  bootstrap and written directly to OpenBao.  No human ever sees them.
-- **Transit encryption** — sensitive per-user data is encrypted via OpenBao's
-  Transit secrets engine before storage.
-- **Fail-fast** — if OpenBao is unreachable at startup, the process exits
-  immediately.  No silent fallback to env vars or defaults.
-
-See :doc:`/domains/core` (Configuration System and OpenBao sections) and
-:doc:`/domains/infrastructure` for operational details.
-
+Runtime ``Settings`` are read from ``OZ_*`` environment variables and fail
+fast when required vars (``OZ_SECRET_KEY``, ``OZ_DATABASE_URL``) are missing.
+Webhook signing secrets are encrypted with Fernet subkeys derived from
+``OZ_SECRET_KEY`` (``core.crypto``, purpose ``"webhook-secret"``, AAD =
+endpoint id); losing ``OZ_SECRET_KEY`` makes them undecryptable.  Per-user
+config lives in ``users.config_override`` (DB-authoritative, Redis-cached)
+with no env-var fallback — and is not encrypted at rest.  See
+:ref:`configuration-and-secrets` in :doc:`/domains/core`.
 
 Infrastructure Stack
 --------------------
@@ -364,8 +323,8 @@ Infrastructure Stack
      - Redis 7+
      - Context cache, rate limiting, ARQ queues
    * - Secrets / Config
-     - OpenBao 2.5+
-     - All runtime config and secrets
+     - ``OZ_*`` env vars + ``core.crypto``
+     - Runtime settings; webhook-secret encryption
    * - Workers
      - ARQ (Redis-based job queue)
      - Background enrichment, webhook delivery

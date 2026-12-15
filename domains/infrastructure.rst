@@ -1,4 +1,4 @@
-Infrastructure — Docker Compose, OpenBao, Observability & Helm
+Infrastructure — Docker Compose, Observability & Helm
 ==============================================================
 
 .. note::
@@ -7,9 +7,9 @@ Infrastructure — Docker Compose, OpenBao, Observability & Helm
    via ``docker-compose.backend.yml`` and the Kubernetes Helm chart.  All paths
    are relative to ``openzync-core/infra/`` unless otherwise noted.
 
-   The infrastructure follows a **zero-fallback secrets model**: OpenBao is the
-   exclusive source of truth for all runtime configuration.  Environment
-   variables are used only for bootstrap credentials.  See ADR-003 and ADR-004 for the architectural rationale.
+   Runtime configuration comes from ``OZ_*`` environment variables (``.env``
+   via ``env_file``); per-user configuration lives in the database.  See
+   :ref:`configuration-and-secrets` in :doc:`/domains/core`.
 
 .. contents:: Sections
    :local:
@@ -22,19 +22,14 @@ Quick Start
 Bring up the entire stack from a cold start::
 
    # 1. Generate required secrets (or populate from infra/.env.example)
-   export BAO_STATIC_SEAL_KEY=$(openssl rand -hex 32)
    export POSTGRES_PASSWORD=$(openssl rand -base64 32)
    export OZ_SECRET_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
-   export OZ_WEBHOOK_SIGNING_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
 
-   # 2. Start all services
-   docker compose -f infra/docker-compose.backend.yml up -d
+   # 2. Start all services (local-db brings up the profile-gated postgres)
+   docker compose -f infra/docker-compose.backend.yml --profile local-db up -d
 
    # 3. Tail logs until the bootstrap sequence completes
    docker compose -f infra/docker-compose.backend.yml logs -f
-
-   # With local LLM inference (optional):
-   docker compose -f infra/docker-compose.backend.yml --profile llm up -d
 
    # With observability (optional):
    docker compose -f infra/docker-compose.backend.yml --profile observability up -d
@@ -47,65 +42,45 @@ sequence completes (~60s on a cold start).
 Docker Compose Backend Stack
 ----------------------------
 
-The compose file at ``infra/docker-compose.backend.yml`` defines 14 services
-across three Docker Compose profiles.
+The compose file at ``infra/docker-compose.backend.yml`` defines the backend
+services across Docker Compose profiles.
 
 **Default profile** (always on)::
 
-   openbao, openbao-init, postgres, postgres-init, postgres-migrate,
-   openbao-write-db, openbao-agent-api, api, openbao-agent-worker,
-   worker, redis
+   api, worker, redis, falkordb, ollama
 
-**Optional profiles**::
+**Profiles**::
 
-   --profile llm             ollama
+   --profile local-db        postgres, postgres-init, postgres-migrate,
+                             minio, minio-init
+   --profile migrate         migrate (external-DB one-shot)
+   --profile alt-graph       surrealdb
    --profile observability   prometheus, grafana, alloy
 
 Service Graph
 ~~~~~~~~~~~~~
 
-The boot sequence is a strict eight-phase directed acyclic graph,
-enforced by ``depends_on: condition: service_healthy`` and
-``service_completed_successfully``::
+The boot sequence is enforced by ``depends_on`` conditions::
 
-   openbao ─► openbao-init ─► postgres ─► postgres-init ─► postgres-migrate
-                                                              │
-                                  ┌───────────────────────────┘
-                                  ▼
-                              openbao-write-db
-                                  │
-                    ┌─────────────┴─────────────┐
-                    ▼                           ▼
-            openbao-agent-api            openbao-agent-worker
-               (sidecar)                     (sidecar)
-                    │                           │
-                    ▼                           ▼
-                   api                        worker
-                    │                           │
-                    └─────────► redis ◄─────────┘
+   postgres ─► postgres-init ─► postgres-migrate   (--profile local-db)
+   redis (service_healthy) ──┐
+   falkordb, ollama (service_started) ──► api, worker
 
 Phases at a glance:
 
-#. **Phase 1 — OpenBao bootstrap.**  ``openbao`` starts; ``openbao-init``
-   initialises, unseals, mounts KV v2, writes policies, creates AppRoles,
-   and enables the Transit engine.
-#. **Phase 2 — System secrets (pre-DB).**  ``openbao-init`` writes all
-   non-DB system config to ``system/config/data/system``.
-#. **Phase 3 — AppRole credential files.**  ``openbao-init`` writes
-   ``role_id`` and ``secret_id`` files for the api/worker Agent sidecars.
-#. **Phase 4 — Postgres starts.**  ``postgres`` boots with pgvector.
-#. **Phase 5 — DB users + least-privilege roles.**  ``postgres-init`` creates
-   the ``openzync`` database, ``openzync_migrator`` (DDL), and
-   ``openzync_app`` (CRUD) roles with auto-generated passwords.
-#. **Phase 6 — Migrations.**  ``postgres-migrate`` runs ``alembic upgrade head``
-   as the migrator user.
-#. **Phase 7 — DB credentials into OpenBao.**  ``openbao-write-db`` reads
-   ``db-creds.json``, constructs ``DATABASE_URL``, and merges it into the
-   OpenBao system secret.
-#. **Phase 8 — api + worker start.**  Each service's OpenBao Agent sidecar
-   authenticates via AppRole and renders the system secret to a shared tmpfs
-   volume.  The api/worker entrypoints source the rendered env file, then
-   ``exec`` uvicorn / ARQ.
+#. **Postgres starts** (``--profile local-db`` only).  ``postgres`` boots
+   with pgvector and becomes healthy via ``pg_isready``.
+#. **DB users + least-privilege roles.**  ``postgres-init`` creates the
+   ``openzync`` database, ``openzync_migrator`` (DDL), and ``openzync_app``
+   (CRUD) roles (one-shot, ``service_completed_successfully`` gate).
+#. **Migrations.**  ``postgres-migrate`` runs ``alembic upgrade head``
+   with ``env_file: ../.env``; ``entrypoint_migrate.sh`` fail-fasts when
+   neither ``OZ_DATABASE_URL`` nor ``DATABASE_URL`` is set.
+#. **api + worker start.**  Both take plain ``.env`` via ``env_file`` and
+   fail fast on missing ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY``.  They
+   depend on ``redis: service_healthy``; ``falkordb``/``ollama`` are
+   ``service_started`` start-order only — aux outages degrade (logged,
+   ``/ready`` reports), never block boot.
 
 Logging defaults (all services)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -128,200 +103,30 @@ Named Volumes
    * - Volume
      - Purpose
      - Mount points
-   * - ``openbao-data``
-     - Raft storage + seal state
-     - ``/vault/data``
-   * - ``openbao-init-data``
-     - Shared bootstrap artefacts
-     - ``/bao-init`` (writers), ``/openbao-bootstrap`` (readers)
-   * - ``openbao-audit-logs``
-     - JSON audit log
-     - ``/vault/logs``
    * - ``postgres-data``
      - Postgres data directory
      - ``/var/lib/postgresql/data``
-   * - ``api-secrets``
-     - Shared render path for api sidecar → api app
-     - ``/openbao/agent`` (sidecar), ``/run/secrets`` (api)
-   * - ``worker-secrets``
-     - Shared render path for worker sidecar → worker app
-     - ``/openbao/agent`` (sidecar), ``/run/secrets`` (worker)
    * - ``redis-data``
      - Redis persistence
      - ``/data``
    * - ``ollama-data``
      - LLM model storage
      - ``/root/.ollama``
-
-.. warning::
-
-   ``api-secrets`` and ``worker-secrets`` are Docker named volumes (not
-   ``tmpfs``) because Compose cannot express a shared ``tmpfs`` across two
-   containers.  In production/Kubernetes, replace these with ``emptyDir``
-   backed by memory (``medium: Memory``).
+   * - ``minio-blob-data``
+     - Blob storage objects
+     - ``/data``
+   * - ``falkordb-data``
+     - FalkorDB data
+     - ``/data``
+   * - ``surrealdb-data``
+     - SurrealDB data (alt-graph profile)
+     - ``/data``
+   * - ``prometheus-data`` / ``grafana-data``
+     - Observability storage
+     - service data paths
 
 Services — Default Profile
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-openbao
-"""""""
-
-.. list-table::
-   :header-rows: 1
-
-   * - Attribute
-     - Value
-   * - Image
-     - ``openbao/openbao:2.5``
-   * - Container name
-     - ``openzync-openbao``
-   * - Ports
-     - ``127.0.0.1:8200:8200``
-   * - Capabilities
-     - ``IPC_LOCK`` (prevents seal memory from being swapped)
-   * - Restart
-     - ``unless-stopped``
-
-.. list-table:: Environment
-   :header-rows: 1
-
-   * - Variable
-     - Source
-     - Purpose
-   * - ``BAO_STATIC_SEAL_KEY``
-     - ``${BAO_STATIC_SEAL_KEY:?...}``
-     - 64-char hex key for auto-unseal (``openssl rand -hex 32``)
-   * - ``BAO_ADDR``
-     - ``http://0.0.0.0:8200``
-     - Listen address
-
-.. list-table:: Volumes
-   :header-rows: 1
-
-   * - Host/Volume
-     - Mount
-     - Mode
-   * - ``openbao-data``
-     - ``/vault/data``
-     - rw
-   * - ``./openbao/config.hcl``
-     - ``/etc/openbao/config.hcl``
-     - ro,z
-   * - ``openbao-audit-logs``
-     - ``/vault/logs``
-     - rw
-
-The healthcheck verifies OpenBao is initialized AND unsealed by checking
-``bao status -format=json`` for ``"sealed":false`` (interval 5s, timeout 5s,
-retries 10, start period 10s).
-
-openbao-init
-""""""""""""
-
-.. list-table::
-   :header-rows: 1
-
-   * - Attribute
-     - Value
-   * - Image
-     - ``openbao/openbao:2.5``
-   * - Container name
-     - ``openzync-openbao-init``
-   * - Depends on
-     - ``openbao: service_started``
-   * - Restart
-     - ``no`` (one-shot bootstrap)
-   * - Entrypoint
-     - ``/bin/sh /init_openbao.sh``
-
-.. list-table:: Environment
-   :header-rows: 1
-
-   * - Variable
-     - Source / Default
-     - Purpose
-   * - ``BAO_ADDR``
-     - ``http://openbao:8200``
-     - OpenBao address for the ``bao`` CLI
-   * - ``BAO_SKIP_VERIFY``
-     - ``true``
-     - TLS skip for dev
-   * - ``OZ_REDIS_URL``
-     - ``redis://redis:6379/0``
-     - Redis connection string
-   * - ``OZ_SECRET_KEY``
-     - **REQUIRED** (``${OZ_SECRET_KEY:?...}``)
-     - App signing key (JWT, crypto)
-   * - ``OZ_ENVIRONMENT``
-     - ``development``
-     - Deployment environment label
-   * - ``OZ_CORS_ORIGINS``
-     - ``http://localhost:3000``
-     - Allowed CORS origins
-   * - ``OZ_LOG_LEVEL``
-     - ``INFO``
-     - Log verbosity
-   * - ``OZ_MAX_WORKERS``
-     - ``4``
-     - Uvicorn worker count
-   * - ``OZ_JWT_ACCESS_TOKEN_TTL_MINUTES``
-     - ``30``
-     - JWT access token lifetime
-   * - ``OZ_JWT_REFRESH_TOKEN_TTL_DAYS``
-     - ``7``
-     - JWT refresh token lifetime
-   * - ``OZ_WEBHOOK_SIGNING_SECRET``
-     - **REQUIRED**
-     - HMAC-SHA256 webhook signing key
-   * - ``OZ_PROMETHEUS_URL``
-     - ``http://prometheus:9090``
-     - Prometheus endpoint
-   * - ``OZ_FALKORDB_URL``
-     - ``redis://redis:6379``
-     - FalkorDB connection string
-   * - ``OZ_FALKORDB_MAX_CONNECTIONS``
-     - ``20``
-     - FalkorDB pool limit
-   * - ``OZ_FALKORDB_SOCKET_TIMEOUT``
-     - ``30``
-     - FalkorDB socket timeout (seconds)
-   * - ``OZ_RATE_LIMIT_IP_MAX``
-     - ``10``
-     - Max requests per IP per window
-   * - ``OZ_RATE_LIMIT_WINDOW_SEC``
-     - ``60``
-     - Rate limit window (seconds)
-   * - ``OZ_HOSTS_ALLOWED``
-     - ``localhost:8000``
-     - Allowed Host header values
-   * - ``OZ_PROMPT_CACHING_ENABLED``
-     - ``true``
-     - Enable Anthropic prompt caching
-   * - ``OZ_PROMPT_CACHING_ANTHROPIC_MIN_TOKENS``
-     - ``1024``
-     - Min tokens for caching
-   * - ``OZ_PROMPT_CACHING_ANTHROPIC_TTL``
-     - ``5m``
-     - Cache TTL
-
-.. list-table:: Volumes
-   :header-rows: 1
-
-   * - Host/Volume
-     - Mount
-     - Mode
-   * - ``openbao-init-data``
-     - ``/bao-init``
-     - rw
-   * - ``./openbao/policies``
-     - ``/policies``
-     - ro
-   * - ``../scripts/init_openbao.sh``
-     - ``/init_openbao.sh``
-     - ro
-
-This is an **idempotent** one-shot container.  It writes a marker file to
-``/bao-init/init-complete`` on success; subsequent runs exit 0 immediately.
 
 postgres
 """"""""
@@ -390,8 +195,10 @@ Creates the ``openzync`` database and two least-privilege roles:
 * ``openzync_migrator`` — DDL (used by Alembic)
 * ``openzync_app`` — CRUD (used by api + worker at runtime)
 
-Passwords are auto-generated with ``openssl rand -base64 32`` and written to
-``/bao-init/db-creds.json`` (mode 0600).
+Passwords come from ``POSTGRES_MIGRATOR_PASSWORD`` /
+``POSTGRES_APP_PASSWORD`` when set, otherwise auto-generated; the script
+prints an export snippet for ``.env`` and writes a container-local
+credentials copy (mode 0600).
 
 .. list-table:: Environment
    :header-rows: 1
@@ -437,85 +244,10 @@ postgres-migrate
    * - Command
      - ``alembic upgrade head``
 
-Unlike the api and worker, the migration container reads the migrator password
-directly from ``/bao-init/db-creds.json`` rather than through an OpenBao Agent
-sidecar.  This keeps the migrator URL (which uses the DDL-privileged user)
-separate from the app URL.
-
-openbao-write-db
-""""""""""""""""
-
-.. list-table::
-   :header-rows: 1
-
-   * - Attribute
-     - Value
-   * - Image
-     - ``openbao/openbao:2.5``
-   * - Container name
-     - ``openzync-openbao-write-db``
-   * - Depends on
-     - ``postgres-migrate: service_completed_successfully``
-   * - Restart
-     - ``no`` (one-shot bootstrap)
-   * - Entrypoint
-     - ``/bin/bash /write_db_to_openbao.sh``
-
-Reads ``db-creds.json``, constructs ``DATABASE_URL``
-(``postgresql+asyncpg://openzync_app:<pw>@postgres:5432/openzync``), reads the
-existing system secret from OpenBao KV, **merges** the new key, and writes the
-combined result back.  Uses CAS (Check-And-Set) on the OpenBao secret version
-to prevent concurrent-overwrite races.
-
-The merged system secret now contains every key the api/worker need
-(``database_url``, ``secret_key``, ``redis_url``, etc.) as a single flat
-object.
-
-openbao-agent-api / openbao-agent-worker
-""""""""""""""""""""""""""""""""""""""""
-
-.. list-table::
-   :header-rows: 1
-
-   * - Attribute
-     - Value
-   * - Image
-     - ``openbao/openbao:2.5``
-   * - Container names
-     - ``openzync-openbao-agent-api``, ``openzync-openbao-agent-worker``
-   * - Depends on
-     - ``openbao-write-db: service_completed_successfully``
-   * - Restart
-     - ``unless-stopped``
-   * - Command
-     - ``agent -config=/etc/bao/agent.hcl``
-
-These sidecar containers run OpenBao Agent, which:
-
-#. Authenticates to OpenBao via **AppRole** using the ``role_id`` and
-   ``secret_id`` files written by ``openbao-init``.
-#. Maintains a long-lived token with automatic renewal.
-#. Using Consul Template syntax, reads the system secret from
-   ``system/config/data/system`` and renders it to ``/openbao/agent/system.env``
-   as a flat KEY=VALUE env file.
-#. Re-renders every 5 minutes (``static_secret_render_interval``).
-
-The healthcheck verifies that ``system.env`` exists, is non-empty, and contains
-``DATABASE_URL=`` (interval 5s, retries 18, start period 10s).
-
-The api and worker containers depend on their respective Agent sidecars with
-``condition: service_healthy``.
-
-.. list-table:: Volumes
-
-   * - Mount
-     - Purpose
-   * - ``openbao-init-data:/openbao-bootstrap:ro``
-     - AppRole credential files
-   * - ``api-secrets:/openbao/agent:rw`` (api) / ``worker-secrets:/openbao/agent:rw`` (worker)
-     - Rendered env file output
-   * - ``./openbao/agent/api.hcl:/etc/bao/agent.hcl:ro`` (api) / ``./openbao/agent/worker.hcl:/etc/bao/agent.hcl:ro`` (worker)
-     - Agent configuration
+The migration container reads ``OZ_DATABASE_URL`` from ``env_file: ../.env``
+(use the migrator URL here — DDL user — not the app URL the api/worker use);
+``entrypoint_migrate.sh`` fail-fasts when neither ``OZ_DATABASE_URL`` nor
+``DATABASE_URL`` is set.
 
 api
 """
@@ -534,7 +266,7 @@ api
    * - Container name
      - ``openzync-api``
    * - Depends on
-     - ``openbao-agent-api: service_healthy``, ``redis: service_healthy``
+     - ``redis: service_healthy``; ``falkordb``/``ollama``: ``service_started``
    * - Ports
      - ``127.0.0.1:8000:8000``
    * - Restart
@@ -560,18 +292,18 @@ api
    * - Variable
      - Source
      - Purpose
-   * - ``OZ_OPENBAO_ADDR``
-     - ``http://openbao:8200``
-     - OpenBao address for runtime platform config access
+   * - ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY``
+     - ``../.env`` (``env_file``)
+     - Required; entrypoint fail-fasts when unset
    * - ``UVICORN_WORKERS``
      - ``1``
      - Uvicorn worker processes (entrypoint handles the rest)
 
-The entrypoint (``/entrypoint_api.sh``, baked into the image) waits for
-``/run/secrets/system.env`` (up to 90s), sources it with ``set -a`` to export
-every variable, optionally reads AppRole credentials from
-``/openbao-bootstrap/api-{role_id,secret_id}``, then ``exec``\ s uvicorn so
-the process becomes PID 1 and receives signals directly.
+The entrypoint (``/entrypoint_api.sh``, baked into the image) fail-fasts
+when ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY`` are unset, logs a redacted
+summary, then ``exec``\ s uvicorn so the process becomes PID 1 and receives
+signals directly.  All config arrives via the environment — no sidecars, no
+rendered secret files.
 
 worker
 """"""
@@ -590,7 +322,7 @@ worker
    * - Container name
      - ``openzync-worker``
    * - Depends on
-     - ``openbao-agent-worker: service_healthy``, ``redis: service_healthy``
+     - ``redis: service_healthy``; ``falkordb``/``ollama``: ``service_started``
    * - Restart
      - ``unless-stopped``
 
@@ -605,8 +337,8 @@ worker
      - 1 GB
 
 Same pattern as the api service: the entrypoint (``/entrypoint_worker.sh``)
-waits for the rendered env file, sources it, then ``exec``\ s
-``python -m services.worker.worker``.
+fail-fasts on missing ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY``, then
+``exec``\ s ``python -m services.worker.worker``.
 
 redis
 """""
@@ -774,9 +506,9 @@ Environment Variables
 Bootstrap Environment
 ~~~~~~~~~~~~~~~~~~~~~
 
-The following are the **only** environment variables the system reads directly
-from the deployment environment.  All other config is loaded from OpenBao at
-runtime.
+All runtime ``Settings`` are read from the deployment environment
+(``OZ_*`` vars, ``.env`` via ``env_file``).  Per-user configuration lives in
+``users.config_override`` — see :ref:`configuration-and-secrets`.
 
 .. list-table:: Required environment variables
    :header-rows: 1
@@ -785,10 +517,14 @@ runtime.
      - Required
      - Purpose
      - Generation
-   * - ``BAO_STATIC_SEAL_KEY``
+   * - ``OZ_DATABASE_URL``
      - Yes
-     - OpenBao auto-unseal key (AES-256-GCM)
-     - ``openssl rand -hex 32`` (64 hex chars)
+     - PostgreSQL connection string (``postgresql+asyncpg://``)
+     - set in ``.env`` (see ``postgres-init`` export snippet)
+   * - ``OZ_REDIS_URL``
+     - Yes
+     - Redis connection string
+     - ``redis://redis:6379/0`` in compose
    * - ``POSTGRES_PASSWORD``
      - Yes (first boot)
      - Postgres superuser password for cluster init
@@ -797,10 +533,6 @@ runtime.
      - Yes
      - JWT signing and app crypto operations
      - ``python -c "import secrets; print(secrets.token_urlsafe(48))"``
-   * - ``OZ_WEBHOOK_SIGNING_SECRET``
-     - Yes
-     - HMAC-SHA256 webhook signature (Svix-compatible)
-     - ``python -c "import secrets; print(secrets.token_urlsafe(32))"``
 
 .. list-table:: Optional environment variables
    :header-rows: 1
@@ -857,332 +589,8 @@ runtime.
      - ``5m``
      - Prompt cache TTL
 
-System Secret (OpenBao KV)
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The optional env vars above are written into the OpenBao system secret at
-``system/config/data/system`` (first by ``init_openbao.sh``, then merged with
-``database_url`` by ``write_db_to_openbao.sh``).  The env var keyword mapping
-in ``init_openbao.sh`` converts ``OZ_*`` uppercase names to lowercase underscore
-keys:
-
-.. list-table:: OpenBao system secret keys
-   :header-rows: 1
-
-   * - Env var
-     - Secret key
-     - Written by
-   * - ``OZ_REDIS_URL``
-     - ``redis_url``
-     - init_openbao.sh
-   * - ``OZ_SECRET_KEY``
-     - ``secret_key``
-     - init_openbao.sh
-   * - ``OZ_PROMETHEUS_URL``
-     - ``prometheus_url``
-     - init_openbao.sh
-   * - ``OZ_CORS_ORIGINS``
-     - ``cors_origins``
-     - init_openbao.sh
-   * - ``OZ_HOSTS_ALLOWED``
-     - ``hosts_allowed``
-     - init_openbao.sh
-   * - ``OZ_ENVIRONMENT``
-     - ``environment``
-     - init_openbao.sh
-   * - ``OZ_LOG_LEVEL``
-     - ``log_level``
-     - init_openbao.sh
-   * - ``OZ_MAX_WORKERS``
-     - ``max_workers``
-     - init_openbao.sh
-   * - ``OZ_JWT_ACCESS_TOKEN_TTL_MINUTES``
-     - ``jwt_access_token_ttl_minutes``
-     - init_openbao.sh
-   * - ``OZ_JWT_REFRESH_TOKEN_TTL_DAYS``
-     - ``jwt_refresh_token_ttl_days``
-     - init_openbao.sh
-   * - ``OZ_WEBHOOK_SIGNING_SECRET``
-     - ``webhook_signing_secret``
-     - init_openbao.sh
-   * - ``OZ_FALKORDB_URL``
-     - ``falkordb_url``
-     - init_openbao.sh
-   * - ``OZ_FALKORDB_MAX_CONNECTIONS``
-     - ``falkordb_max_connections``
-     - init_openbao.sh
-   * - ``OZ_FALKORDB_SOCKET_TIMEOUT``
-     - ``falkordb_socket_timeout``
-     - init_openbao.sh
-   * - ``OZ_RATE_LIMIT_IP_MAX``
-     - ``rate_limit_ip_max``
-     - init_openbao.sh
-   * - ``OZ_RATE_LIMIT_WINDOW_SEC``
-     - ``rate_limit_window_sec``
-     - init_openbao.sh
-   * - ``OZ_PROMPT_CACHING_ENABLED``
-     - ``prompt_caching_enabled``
-     - init_openbao.sh
-   * - ``OZ_PROMPT_CACHING_ANTHROPIC_MIN_TOKENS``
-     - ``prompt_caching_anthropic_min_tokens``
-     - init_openbao.sh
-   * - ``OZ_PROMPT_CACHING_ANTHROPIC_TTL``
-     - ``prompt_caching_anthropic_ttl``
-     - init_openbao.sh
-   * - *(constructed)*
-     - ``database_url``
-     - write_db_to_openbao.sh
-
----
-
-OpenBao Configuration
----------------------
-
-OpenBao is the system's **sole source of truth** for all runtime configuration.
-The stack uses:
-
-* **KV v2** at ``system/config/`` for flat system-level config and per-user
-  config (``org_<uuid>/config/``).
-* **AppRole** auth at ``auth/approle/`` for machine-to-machine authentication.
-* **Transit** engine at ``transit/`` for server-side encryption/decryption of
-  sensitive org data (API keys, webhook secrets).
-
-Server Config
-~~~~~~~~~~~~~
-
-File: ``infra/openbao/config.hcl``
-
-.. code-block:: hcl
-
-   storage "raft" {
-     path    = "/vault/data"
-     node_id = "node1"
-   }
-
-   listener "tcp" {
-     address       = "0.0.0.0:8200"
-     tls_disable   = true       # dev only — enable TLS in production
-   }
-
-   seal "static_kv" {}          # reads BAO_STATIC_SEAL_KEY env var
-
-   audit "file" {
-     path    = "/vault/logs/audit.log"
-     format  = "json"
-   }
-
-   api_addr     = "http://0.0.0.0:8200"
-   cluster_addr = "https://0.0.0.0:8201"
-   log_level    = "info"
-
-Key points:
-
-* **Raft storage** with a single node for dev.  Production should use a Raft
-  cluster (3 or 5 nodes).
-* **Static KV seal** reads the ``BAO_STATIC_SEAL_KEY`` environment variable
-  (64-char hex).  The container's ``IPC_LOCK`` capability prevents the seal key
-  from being swapped to disk.
-* **File audit log** records every authenticated request in JSON format.
-  Mount ``openbao-audit-logs`` as a persistent volume in production.
-* ``tls_disable = true`` is **development only**.  Production must enable TLS
-  and use a proper seal mechanism (Shamir, cloud KMS, or HSM).
-
-AppRole Configuration
-~~~~~~~~~~~~~~~~~~~~~
-
-Two AppRole identities are created during bootstrap:
-
-.. list-table:: AppRole identities
-   :header-rows: 1
-
-   * - AppRole
-     - Bound Policy
-     - Token TTL
-     - Max TTL
-     - Used by
-   * - ``openzync-app``
-     - ``openzync-app``
-     - 24h
-     - 72h
-     - api service (via openbao-agent-api)
-   * - ``openzync-worker``
-     - ``openzync-worker``
-     - 72h
-     - 168h
-     - worker service (via openbao-agent-worker)
-
-ACL Policies
-~~~~~~~~~~~~
-
-openzync-app (``infra/openbao/policies/openzync-app.hcl``)
-""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
-
-Grants the API server permission to:
-
-* Read system-level config from the ``system/`` namespace.
-* Create, read, update, and delete user-level namespaces.
-* Enable secrets engines within org namespaces.
-* Read and write user-level config keys.
-* Encrypt, decrypt, and rewrap with any Transit key (but **not** create or
-  delete keys).
-
-Key paths:
-
-.. code-block:: hcl
-
-   path "system/config/data/*"              { capabilities = ["read", "list"] }
-   path "sys/namespaces/*"                  { capabilities = ["create", "read", "update", "delete", "list"] }
-   path "+/config/data/*"                   { capabilities = ["create", "read", "update", "delete", "list"] }
-   path "transit/encrypt/*"                 { capabilities = ["create", "update"] }
-   path "transit/decrypt/*"                 { capabilities = ["create", "update"] }
-   path "transit/keys/*"                    { capabilities = ["read", "list"] }
-
-openzync-worker (``infra/openbao/policies/openzync-worker.hcl``)
-""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""
-
-Grants the ARQ worker permission to:
-
-* Read system-level config.
-* Read user-level config keys (read-only — workers never write config).
-* Decrypt with Transit keys (but **not** encrypt).
-
-Key paths:
-
-.. code-block:: hcl
-
-   path "system/config/data/*"              { capabilities = ["read", "list"] }
-   path "+/config/data/*"                   { capabilities = ["read", "list"] }
-   path "transit/decrypt/*"                 { capabilities = ["create", "update"] }
-
-Transit Engine
-~~~~~~~~~~~~~~
-
-Three AES256-GCM96 encryption keys are created during bootstrap:
-
-.. list-table:: Transit keys
-   :header-rows: 1
-
-   * - Key name
-     - Purpose
-     - Write access
-     - Read access
-   * - ``org-api-key``
-     - Encrypts user-level LLM/embedding API keys
-     - api
-     - worker
-   * - ``webhook-secret``
-     - Encrypts webhook signing secrets
-     - api
-     - worker
-   * - ``pii-encryption``
-     - Encrypts PII data at rest
-     - api
-     - worker
-
-Each encrypt/decrypt operation uses the caller's UUID as additional
-authenticated data (AAD), so ciphertext from one org context cannot be
-decrypted by another.
-
-Agent Configuration
-~~~~~~~~~~~~~~~~~~~
-
-api.hcl (``infra/openbao/agent/api.hcl``)
-"""""""""""""""""""""""""""""""""""""""""
-
-The api Agent sidecar authenticates as ``openzync-app`` and renders the
-system secret to ``/openbao/agent/system.env``.
-
-Key configuration:
-
-.. code-block:: hcl
-
-   auto_auth {
-     method "approle" {
-       mount_path = "auth/approle"
-       config = {
-         role_id_file_path                    = "/openbao-bootstrap/api-role_id"
-         secret_id_file_path                  = "/openbao-bootstrap/api-secret_id"
-         remove_secret_id_file_after_reading   = true
-       }
-     }
-   }
-
-   template {
-     destination          = "/openbao/agent/system.env"
-     perms                = "0600"
-     error_on_missing_key = true
-     contents = <<EOT
-   {{- with secret "system/config/data/system" -}}
-   {{- range $k, $v := .Data.data }}
-   {{ $k | upper }}={{ $v }}
-   {{ end -}}
-   {{- end }}
-   EOT
-   }
-
-   vault {
-     address = "http://openbao:8200"
-     retry {
-       backoff     = "exponential"
-       max_retries = 10
-     }
-   }
-
-Security properties:
-
-* ``secret_id`` file deleted after first successful read.
-* ``system.env`` is written with mode 0600.
-* ``error_on_missing_key`` causes the Agent to fail render if the template
-  references a missing key.
-* ``exit_on_retry_failure`` terminates the Agent if it cannot reach OpenBao
-  after all retries.
-* Tokens auto-renew via periodic AppRole login.
-
-worker.hcl (``infra/openbao/agent/worker.hcl``)
-"""""""""""""""""""""""""""""""""""""""""""""""
-
-Same pattern as api.hcl, but authenticates as ``openzync-worker`` using
-``worker-role_id`` and ``worker-secret_id``.
-
----
-
 Bootstrap Scripts
 -----------------
-
-``scripts/init_openbao.sh``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Idempotent one-shot bootstrap for OpenBao.  Triggered by the
-``openbao-init`` Compose service.  Flow:
-
-#. Checks for marker file ``/bao-init/init-complete`` — exits 0 if present.
-#. Waits for OpenBao to be reachable (``bao status`` returning valid JSON,
-   max 60 attempts / 2s interval).
-#. Determines if OpenBao is already initialised via ``bao status -format=json``.
-#. **First run path:**
-   a. ``bao operator init`` — 5 key shares, 3 key threshold.
-   b. Saves unseal keys to ``/bao-init/unseal-keys.json`` (mode 0600).
-   c. Saves root token to ``/bao-init/root-token`` (mode 0600).
-   d. Unseals with 3 of 5 keys.
-#. **Re-run path (already initialised):**
-   a. Unseals from saved keys + root token.
-#. Authenticates with root token.
-#. Creates ``system`` namespace.
-#. Enables KV v2 at ``system/config``.
-#. Writes combined system secret (all ``OZ_*`` env vars minus ``DATABASE_URL``)
-   to ``system/config/data/system`` via a Python subprocess (args are passed
-   as separate argv items to avoid shell interpolation of special characters).
-#. Enables AppRole auth.
-#. Writes ACL policies from ``/policies/*.hcl``.
-#. Creates ``openzync-app`` and ``openzync-worker`` AppRoles.
-#. Enables Transit engine and creates the three encryption keys.
-#. Retrieves AppRole credentials via ``bao read`` / ``bao write -f``.
-#. Writes credential files to ``/bao-init/``:
-   ``api-role_id``, ``api-secret_id``, ``worker-role_id``, ``worker-secret_id``.
-   All mode 0600, written via ``printf '%s'`` to avoid newline.
-#. Optionally revokes root token (if ``BAO_REVOKE_ROOT_TOKEN=true`` — not
-   the default).
-#. Writes ``/bao-init/init-complete`` marker.
 
 ``scripts/init_postgres.sh``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1206,68 +614,36 @@ Idempotent one-shot bootstrap for PostgreSQL.  Triggered by the
    * App: ``CONNECT``, ``USAGE``, ``SELECT/INSERT/UPDATE/DELETE`` on all
      tables, ``USAGE/SELECT`` on all sequences, plus default privileges
      **for objects created by the migrator role**.
-#. Writes credentials JSON to ``/bao-init/db-creds.json`` (mode 0600, built
-   safely via Python ``os.open`` with atomically-set mode).
+#. Writes a container-local credentials JSON (mode 0600, built safely via
+   Python ``os.open`` with atomically-set mode) and prints an export
+   snippet for ``.env``.
 #. Clears all passwords from shell memory (``unset``).
-
-``scripts/write_db_to_openbao.sh``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Idempotent one-shot script that merges the auto-generated ``DATABASE_URL``
-into the OpenBao system secret.  Triggered by the ``openbao-write-db`` Compose
-service.  Flow:
-
-#. Checks for marker file ``/bao-init/db-creds-written`` — exits 0 if present.
-#. Waits for ``db-creds.json`` (up to 60 attempts / 2s).
-#. Waits for ``root-token`` (up to 60 attempts / 2s).
-#. Waits for OpenBao reachable + initialised + unsealed.
-#. Authenticates with root token.
-#. Reads ``db-creds.json``, constructs ``DATABASE_URL``
-   (``postgresql+asyncpg://openzync_app:<pw>@postgres:5432/openzync``).
-#. Reads the existing system secret from OpenBao
-   (``bao kv get -format=json system/config/data/system``).
-#. Merges ``database_url`` into the existing data.
-#. Writes the merged secret back with **CAS** (check-and-set) using the
-   current version — prevents concurrent-overwrite races.
-#. **Verifies** by reading back the secret and asserting ``database_url`` is
-   present and matches.
-#. Writes ``/bao-init/db-creds-written`` marker.
 
 ``scripts/entrypoint_api.sh``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Runs as PID 1 in the ``api`` container.  Flow:
+Runs as PID 1 in the ``api`` container.  All config arrives via the
+environment (compose ``env_file: ../.env`` plus direct ``OZ_*`` entries) —
+no sidecars, no rendered secret files.  Flow:
 
-#. Waits for ``/run/secrets/system.env`` to exist and contain
-   ``DATABASE_URL=`` (up to 90s, 1s intervals).
-#. Times out with FATAL if the file never appears.
-#. Sources the env file with ``set -a`` (auto-export).
-#. Reads AppRole credentials from ``/openbao-bootstrap/api-role_id`` and
-   ``/openbao-bootstrap/api-secret_id`` as fallback for ``OZ_OPENBAO_ROLE_ID``
-   / ``OZ_OPENBAO_SECRET_ID`` (these are not part of the system secret).
-#. Logs redacted ``DATABASE_URL`` setup confirmation.
+#. Fail-fasts when ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY`` are unset.
+#. Logs a redacted ``DATABASE_URL`` summary.
 #. ``exec``\ s ``uvicorn services.api.asgi:app`` — becomes PID 1.
 
 ``scripts/entrypoint_worker.sh``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Same pattern as the api entrypoint, but:
-
-* Reads ``/openbao-bootstrap/worker-role_id`` / ``worker-secret_id``.
-* ``exec``\ s ``python -m services.worker.worker``.
+Same pattern: fail-fasts on missing ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY``,
+then ``exec``\ s ``python -m services.worker.worker`` as PID 1.
 
 ``scripts/entrypoint_migrate.sh``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Runs as PID 1 in the ``postgres-migrate`` container.  Unlike the api/worker,
-this does **not** use an OpenBao Agent sidecar.  Flow:
-
-#. Waits for ``/bao-init/db-creds.json`` to appear (up to 60s).
-#. Constructs ``DATABASE_URL`` using **migrator** credentials (not app
-   credentials) via a Python heredoc — never interpolates passwords through
-   the shell (defence-in-depth).
-#. Exports ``DATABASE_URL``.
-#. ``exec``\ s the CMD (typically ``alembic upgrade head``).
+Runs as PID 1 in the ``postgres-migrate`` container.  Reads
+``DATABASE_URL`` / ``OZ_DATABASE_URL`` straight from the environment
+(compose ``env_file: ../.env``) and fail-fasts when neither is set.  Use
+the migrator URL here (DDL user), not the app URL.  ``exec``\ s the CMD
+(typically ``alembic upgrade head``).
 
 ---
 
@@ -1714,7 +1090,7 @@ related targets:
      - Tail logs from all containers
    * - ``make docker-reset``
      - ``docker compose -f infra/docker-compose.backend.yml down -v && up -d``
-     - Full reset (removes volumes, including OpenBao state and Postgres data)
+     - Full reset (removes volumes, including Postgres data)
    * - ``make migrate``
      - ``alembic upgrade head``
      - Apply pending Alembic migrations (local, not inside Docker)
@@ -1769,26 +1145,15 @@ Production Considerations
 Secrets
 ~~~~~~~
 
-* Replace the static KV seal with **Shamir** (5-of-3) or a **cloud KMS**
-  (AWS KMS, GCP CKMS, Azure Key Vault).
-* Enable **TLS** on OpenBao — remove ``tls_disable = true`` from
-  ``config.hcl``.
-* Set ``BAO_REVOKE_ROOT_TOKEN=true`` in ``openbao-init`` to revoke the root
-  token after bootstrap.
-* Deploy the OpenBao audit log volume with a persistent storage class.
-
-OpenBao High Availability
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-* Deploy a Raft cluster with 3 or 5 OpenBao nodes.
-* Place the Raft storage on persistent volumes with a suitable storage class.
-* Configure performance standby nodes for read scaling.
+* Treat ``.env`` as the secret: it carries ``OZ_SECRET_KEY`` and
+  ``OZ_DATABASE_URL``.  Back it up; losing ``OZ_SECRET_KEY`` makes stored
+  webhook secrets undecryptable (re-create the webhooks' secrets).
+* Rotate ``OZ_SECRET_KEY`` via the decrypt-only ``OZ_SECRET_KEY_PREVIOUS``
+  window — see :doc:`/guides/rotating-keys`.
 
 Networking
 ~~~~~~~~~~
 
-* Replace ``api-secrets`` and ``worker-secrets`` named volumes with ``tmpfs``
-  mounts (Kubernetes ``emptyDir.medium: Memory``).
 * Switch NGINX scrape target to ``api:8000`` (internal Docker DNS) instead of
   ``host.docker.internal``.
 * Configure proper DNS and TLS certificates for the NGINX SSL server block.
@@ -1806,24 +1171,23 @@ PostgreSQL
 ~~~~~~~~~~
 
 * Use an external managed PostgreSQL instance (RDS, Cloud SQL) in production.
-* The bootstrap credentials must then be pre-seeded into OpenBao; the
-  ``postgres-init`` and ``postgres-migrate`` services are skipped.
+* Point ``OZ_DATABASE_URL`` at it in ``.env``; the ``postgres-init`` and
+  ``postgres-migrate`` services are skipped (use the ``migrate`` profile
+  one-shot for migrations instead).
 * Set ``pool_recycle`` to 1 hour in the SQLAlchemy engine to handle
   connection expiration.
 
 Disaster Recovery
 ~~~~~~~~~~~~~~~~~
 
-Two pieces of state require regular backups:
+Back up:
 
-#. **OpenBao Raft storage** (``openbao-data`` volume) — contains all secrets
-   and encryption keys.  Without this, secrets are irrecoverable.
-#. **OpenBao init data** (``openbao-init-data`` volume) — contains the unseal
-   keys, root token (if not revoked), AppRole credentials, and DB credentials.
+#. **``postgres-data`` volume** — all application data, including
+   ``users.config_override`` (per-user config) and webhook endpoint rows
+   (signing secrets encrypted under ``OZ_SECRET_KEY``).
+#. **``.env``** — ``OZ_SECRET_KEY`` in particular.  Without it, stored
+   webhook secrets are undecryptable and must be re-created.
 
-If the init data volume is lost: re-run ``openbao-init`` (regenerates AppRole
-``secret_id``\ s), re-run ``init_postgres.sh`` (regenerates DB user passwords),
-then re-run ``openbao-write-db`` (pushes new ``DATABASE_URL`` to OpenBao).
 
 ---
 
@@ -1832,53 +1196,6 @@ Troubleshooting & Known Issues
 
 This section documents issues encountered during deployment and operation,
 organized by subsystem.
-
-OpenBao Namespace & Auth
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. list-table::
-   :header-rows: 1
-
-   * - Issue
-     - Root Cause
-     - Fix
-
-   * - Namespace creation (``sys/namespaces/*``) returns 403
-     - OpenBao restricts ``/sys/namespaces`` to the **root namespace**
-       (see `OpenBao docs — Restricted API paths <https://openbao.org/docs/concepts/namespaces/#restricted-api-paths>`_).
-       The API's AppRole token operates in the ``system/`` child namespace.
-     - ``OpenBaoClient`` reads the root token from
-       ``/openbao-bootstrap/root-token`` and uses it for
-       ``create_namespace()``. Regular operations continue using the
-       AppRole token.
-
-   * - KV engine mount (``sys/mounts/*``) returns "namespace not found"
-     - Same restriction: ``/sys/mounts`` is also root-namespace-only.
-     - ``enable_kv_v2()`` accepts ``use_root_token=True`` to use the
-       root token for mount operations.
-
-   * - ``X-Vault-Namespace: org_<uuid>/`` returns "namespace not found"
-       even though the namespace exists under ``system/``
-     - ``X-Vault-Namespace`` resolves relative to the **root namespace**,
-       not the token's namespace. ``org_<uuid>/`` does not exist at root
-       level — it is a child of ``system/``.
-     - ``_org_ns()`` now returns the full absolute path
-       (``system/org_<uuid>/``) by prepending ``self._namespace``.
-       All KV/config/transit operations use this full path.
-
-   * - ``_ns_or_none`` suppresses ``X-Vault-Namespace`` header
-     - The helper returned ``None`` when ``self._namespace == ns``
-       (both ``"system/"``), which removed the namespace header and
-       caused 403 on all system config requests.
-     - Removed ``_ns_or_none``; ``read_system_config`` and
-       ``write_system_config`` pass ``self._namespace`` directly.
-
-   * - Worker settings not found after system config key rename
-     - ``SYSTEM_KEY_MAPPING`` keys were changed from lowercase
-       (``database_url``) to uppercase ``OZ_*`` (``OZ_DATABASE_URL``),
-       but ``worker_settings.py`` still used the old lowercase keys.
-     - Updated ``_WORKER_KEYS``, ``_FIELD_OVERRIDES``, and
-       ``_INT_FIELDS`` to match the new ``OZ_*`` key format.
 
 Application Configuration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1896,10 +1213,11 @@ Application Configuration
      - Changed ``SMTP_USE_TLS`` default to ``False`` (STARTTLS
        on port 587 is the modern default).
 
-   * - ``WEBHOOK_SIGNING_SECRET`` fails Pydantic ``min_length=32``
-     - A short test value (17 chars) was in the system config.
-     - Regenerated with ``secrets.token_urlsafe(32)`` and updated
-       in OpenBao KV.
+   * - Webhook signing fails after key rotation
+     - A signing secret is still encrypted under the retired key.
+     - Re-create the webhook secret under the current key (see
+       :doc:`/guides/rotating-keys`), or keep ``OZ_SECRET_KEY_PREVIOUS``
+       set during the rotation window.
 
    * - Resend email fails with "domain not verified"
      - Resend requires domain verification before sending to
@@ -1964,8 +1282,8 @@ Infrastructure & Deployment
 Related Documentation
 ---------------------
 
-* :doc:`/domains/core` — The Python ``core.config`` module (``BootstrapSettings``
-  and ``Settings``).
+* :doc:`/domains/core` — The Python ``core.config`` module (``Settings``)
+  and the configuration/secrets model.
 * :doc:`/domains/workers` — The ARQ background worker service.
 * :doc:`/domains/api_layer` — The FastAPI application layer.
 * :doc:`/guides/deployment` — Deployment guide and checklist.

@@ -251,8 +251,8 @@ The following settings in ``core/config.py`` control the auth subsystem:
      - ``7``
      - Refresh token lifetime in days (1-90)
 
-All values are loaded from OpenBao at startup — see :doc:`core` for the
-configuration system documentation.
+All values are read from ``OZ_*`` env vars at startup — see :doc:`core` for
+the configuration system documentation.
 
 
 Models

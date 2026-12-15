@@ -3,8 +3,8 @@ Rotating runtime keys (dual-key rotation)
 
 All runtime configuration lives in ``OZ_*`` environment variables
 (``.env``), read directly at startup — there is no secret store, no
-sidecar, and no seal key. Secrets at rest (webhook signing secrets, PII
-fields) are encrypted with Fernet under per-purpose subkeys derived from
+sidecar, and no seal key. Webhook signing secrets are encrypted with
+Fernet under a per-purpose subkey derived from
 ``OZ_SECRET_KEY`` (see ``core.crypto``). ``OZ_SECRET_KEY_PREVIOUS``
 decrypts only, providing the rotation window: set it while rotating so
 old ciphertexts still verify while new ones use the fresh key.
@@ -34,9 +34,9 @@ Rotate OZ_SECRET_KEY
 
 3. Re-encrypt live secrets under the new key. Webhook signing secrets
    are single-key Fernet rows — **re-create each webhook** (create with
-   the new key, verify delivery, delete the old one). Per-user LLM keys
-   and PII fields in ``users.config_override`` are re-encrypted on next
-   write; to force it, re-save the platform config.
+   the new key, verify delivery, delete the old one). Per-user LLM keys in
+   ``users.config_override`` are stored as-is (no encryption at rest), so
+   rotation does not change them.
 
 4. Verify, then close the window::
 

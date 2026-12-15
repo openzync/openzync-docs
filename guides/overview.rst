@@ -50,9 +50,8 @@ The system is built as a **FastAPI** application with:
   :doc:`/domains/graph_backends`) supporting PostgreSQL-native (default),
   FalkorDB, or SurrealDB for entity-relation storage.  The backend is
   resolved per-user at runtime.
-- **OpenBao** (Vault-compatible secrets manager) as the **sole source of
-  truth** for all runtime configuration and secrets.  See
-  :doc:`/domains/infrastructure` for the architectural rationale.
+- **``OZ_*`` env-var settings** for runtime config; per-user config in
+  ``users.config_override``.  See :ref:`configuration-and-secrets`.
 - **ARQ worker pool** with **high- and low-priority queues** for background
   tasks: entity extraction, fact extraction, dialog classification, embedding
   computation, episode enrichment, entity merging, and user summarisation.
@@ -100,8 +99,8 @@ Key features
 - **MCP server** — Model Context Protocol server for AI tool integration
   (tools for sessions, memory, facts, graph, and users).  See
   :doc:`/domains/mcp_server`.
-- **OpenBao-based secrets management** — zero-fallback bootstrap, AppRole
-  machine auth, Transit engine for encrypting API keys and PII at rest.
+- **Local webhook-secret encryption** — Fernet subkeys derived from
+  ``OZ_SECRET_KEY`` (``core.crypto``).
 - **Idempotency** — request-level idempotency keys across mutation endpoints.
 - **Audit logging** — structured audit trail of configuration changes and
   sensitive operations.
@@ -134,8 +133,7 @@ Tech stack
      - PostgreSQL-native, FalkorDB, SurrealDB (pluggable via
        :doc:`/domains/graph_backends`)
    * - **Secrets management**
-     - OpenBao (Vault-compatible) with AppRole auth, Transit engine
-       (encryption-as-a-service)
+     - ``OZ_*`` env vars; ``core.crypto`` Fernet/HKDF for webhook secrets
    * - **Observability**
      - Prometheus, Grafana, Alloy (OpenTelemetry collector)
    * - **Structured logging**
@@ -158,7 +156,7 @@ Related documentation
 Core infrastructure:
 
 - :doc:`/domains/core` — Configuration system, async DB/Redis/ARQ connection
-  management, exception hierarchy, structured logging, OpenBao integration
+  management, exception hierarchy, structured logging
 - :doc:`/domains/llm` — LLM backend abstraction, providers, caching
 - :doc:`/domains/graph_backends` — Pluggable graph backend abstraction
 - :doc:`/domains/reranker` — Cross-encoder reranker for hybrid retrieval
@@ -169,8 +167,8 @@ Domain services:
 - :doc:`/domains/memory_context` — Session memory, context retrieval, hybrid
   search
 - :doc:`/domains/admin_webhooks` — Webhook system, event types, delivery
-- :doc:`/domains/infrastructure` — Docker Compose, OpenBao secrets bootstrap,
-  Helm chart, observability stack, production considerations
+- :doc:`/domains/infrastructure` — Docker Compose, Helm chart, observability
+  stack, production considerations
 
 API & workers:
 

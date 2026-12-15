@@ -69,24 +69,15 @@ The worker process is started via::
 This invokes :func:`services.worker.worker.main`, which runs the following
 startup phases:
 
-Phase 1 — OpenBao Bootstrapping
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Phase 1 — Env Settings Load (fail-fast)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The worker authenticates to OpenBao using **worker-specific AppRole**
-credentials (``OPENBAO_WORKER_ROLE_ID`` / ``OPENBAO_WORKER_SECRET_ID``)
-if provided, falling back to the main OpenBao credentials.  This allows
-operators to scope worker permissions independently from the API service::
-
-    _role_id = _bootstrap.OPENBAO_WORKER_ROLE_ID or _bootstrap.OPENBAO_ROLE_ID
-    _secret_id = _bootstrap.OPENBAO_WORKER_SECRET_ID or _bootstrap.OPENBAO_SECRET_ID
-
-Once authenticated, it calls :func:`init_worker_settings_from_bao` to load
-``DATABASE_URL``, ``REDIS_URL``, ``ENV``, ``LOG_LEVEL``, and other worker
-settings into the :class:`WorkerSettings` singleton.
-
-A **persistent** :class:`OpenBaoClient` is created and stored in the worker
-context for per-task platform config resolution.  This avoids re-authenticating
-on every task invocation.
+``main()`` first calls ``init_worker_settings()`` —
+``WorkerSettings.from_env()`` reads ``OZ_*`` env vars directly — and
+``core.config.get_settings()``.  Missing required vars
+(``OZ_DATABASE_URL``, ``OZ_SECRET_KEY``) abort startup.  All config arrives
+via the environment (compose ``env_file: ../.env``) — no sidecars, no
+rendered secret files.
 
 Phase 2 — Shared Resource Initialisation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -102,7 +93,6 @@ Context Key           Resource
 ``graph_backend_dispatcher`` ``GraphBackendDispatcher`` registry
 ``surreal_connection_pool`` Lazy per-user SurrealDB connection pool
 ``falkordb_client``   FalkorDB client (optional — graceful fallback)
-``openbao_client``    Persistent authenticated OpenBao client
 ==================== ==========================================================
 
 The shared DB engine eliminates per-task connection churn that would exhaust
@@ -135,14 +125,9 @@ Container Entrypoint
 
 The worker container is started by ``scripts/entrypoint_worker.sh``, which:
 
-1. Waits up to 90 seconds for an OpenBao Agent sidecar to render secrets
-   to ``/run/secrets/system.env`` (checked periodically — exits fatally if
-   the file is not ready in time).
-2. Sources the secrets file as environment variables.
-3. Falls back to reading OpenBao AppRole credentials from bootstrap files
-   at ``/openbao-bootstrap/worker-role_id`` / ``worker-secret_id`` if not
-   already set.
-4. Execs ``python -m services.worker.worker`` as PID 1 (no intermediate
+1. Fail-fasts when ``OZ_DATABASE_URL`` or ``OZ_SECRET_KEY`` is unset.
+2. Logs a redacted ``DATABASE_URL`` summary.
+3. Execs ``python -m services.worker.worker`` as PID 1 (no intermediate
    shell wrapper — signals are received directly).
 
 The container entrypoint is independent from the API entrypoint
@@ -155,8 +140,9 @@ Configuration — ``WorkerSettings``
 
 Module: ``services.worker.worker_settings``
 
-Worker configuration is loaded from OpenBao at startup via
-:func:`init_worker_settings_from_bao`.  The settings singleton is accessed as::
+Worker configuration is loaded from ``OZ_*`` env vars at startup via
+``WorkerSettings.from_env()`` (``init_worker_settings()``).  The settings
+singleton is accessed as::
 
     from services.worker.worker_settings import settings
 
@@ -167,7 +153,7 @@ All durations are in seconds unless otherwise noted.
 
 .. class:: WorkerSettings
 
-   Worker-specific configuration loaded from OpenBao or environment variables.
+   Worker-specific configuration loaded from ``OZ_*`` env vars.
 
    =================================== ========== =================================
    Field                               Default    Description
@@ -193,9 +179,8 @@ All durations are in seconds unless otherwise noted.
    ``AUTO_RUN_COMMUNITY_DETECTION``    ``False``   Event-driven vs nightly cron
    =================================== ========== =================================
 
-OpenBao key mapping follows ``SYSTEM_KEY_MAPPING`` in ``core/openbao.py``.
-Validated at startup against the canonical key set — any drift is caught
-immediately, not at runtime.
+Validated at startup — missing required ``OZ_*`` vars fail fast, not at
+task runtime.
 
 .. _arq-pool-label:
 
@@ -457,8 +442,8 @@ the appropriate :class:`GraphBackend` implementation.
 
    Resolution order:
 
-   1. Read ``platform_config.graph_backend`` (cache-first via OpenBao,
-      DB-authoritative).
+   1. Read ``platform_config.graph_backend`` (cache-first, DB-authoritative
+      via ``users.config_override``).
    2. If the backend name is ``"none"`` or resolution fails: fall back to
       :class:`PostgresGraphBackend` (default) or return ``None``.
    3. If SurrealDB is configured, acquire a connection from the shared
@@ -496,7 +481,7 @@ Every task follows the ARQ contract:
 
 * The first parameter is ``ctx: object`` — the ARQ worker context dict that
   provides shared resources (``db_engine``, ``db_session_factory``, ``redis``,
-  ``openbao_client``, etc.).
+  etc.).
 * Remaining parameters are the task-specific arguments received at enqueue
   time.
 * Tasks return ``None`` (void tasks) or a ``dict`` (for tasks whose callers
@@ -705,7 +690,7 @@ Every task follows the ARQ contract:
    **Pipeline**:
 
    1. Check idempotency (bit 1).
-   2. Fetch per-user config from OpenBao — resolves embedding backend,
+   2. Fetch per-user config via ``get_platform_config`` — resolves embedding backend,
       model, and dimension from ``platform_config.embedding_backend``,
       ``embedding_model``, ``embedding_dim``.  **There is no env-var
       fallback** — if any required field is ``None``, the task raises
@@ -751,7 +736,7 @@ Every task follows the ARQ contract:
    **Pipeline**:
 
    1. Fetch fact content from DB if not provided as parameter.
-   2. Fetch per-user config from OpenBao.
+   2. Fetch per-user config via ``get_platform_config``.
    3. Resolve embedding backend, generate embedding, validate dimension.
    4. Store vector in ``facts.embedding``.
 
@@ -1198,8 +1183,6 @@ injected into every task invocation:
   default) shared across all tasks.
 * **SurrealDB**: Lazy per-user connection pool.  Connections are created on
   demand and cached within the worker process.
-* **OpenBao client**: One persistent authenticated client shared across all
-  tasks for platform config resolution.
 
 
 Deployment Sizing
@@ -1267,8 +1250,7 @@ Job Lifecycle Callbacks
 The worker registers two ARQ callbacks:
 
 * ``on_job_end`` — Logs completion with duration, emits Prometheus metrics.
-* ``on_shutdown`` — Closes the persistent OpenBao client, logs shutdown
-  completion.
+* ``on_shutdown`` — Logs shutdown completion.
 
 See :func:`services.worker.worker.on_job_end` and
 :func:`services.worker.worker.on_shutdown`.

@@ -65,17 +65,16 @@ Before you begin, ensure you have the following installed and available on your
 
 * **Docker** ``>=24.0`` and **Docker Compose** ``>=v2.20``
   (``docker compose`` plugin, not the standalone ``docker-compose``).
-* **~3 GB** of free disk space for the backing containers (PostgreSQL, Redis,
-  OpenBao) plus the Docker images.
+* **~3 GB** of free disk space for the backing containers (PostgreSQL, Redis)
+  plus the Docker images.
 * **OpenSSL** (``openssl``) and **Python 3.11+** (``python3``) — used to
   generate the required bootstrap secrets.
 * **curl** for API smoke-testing (or any HTTP client of your choice).
 * **Ports** ``8000`` (api), ``5432`` (Postgres — **Option A** local-db
   only; **Option B** with an external Postgres uses your host's Postgres
   port instead), ``6380`` (Redis — note: **not** ``6379``; the container's
-  ``6379`` is published on host ``6380``), ``6381`` (FalkorDB, the default
-  graph backend — always on, no profile needed), and ``8200`` (OpenBao)
-  free on ``127.0.0.1``. With ``--profile local-db`` also ``9000``/``9001``
+  ``6379`` is published on host ``6380``), and ``6381`` (FalkorDB, the default
+  graph backend — always on, no profile needed) free on ``127.0.0.1``. With ``--profile local-db`` also ``9000``/``9001``
   (MinIO); with ``--profile alt-graph`` also ``8001`` (SurrealDB). Profile
   ports ``11434`` (llm) and ``9090``/``3000``/``4317`` (observability) only
   apply when those profiles are enabled.
@@ -92,24 +91,22 @@ Step 1 — Clone the repository
    git clone https://github.com/rohnsha0/openzync.git
    cd openzync/openzync-core
 
-Step 2 — Generate bootstrap secrets
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Step 2 — Generate secrets in ``.env``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The stack uses four required environment variables. Three of them are
-**bootstrap-only** — after first boot, every secret is stored in OpenBao and
-auto-rotated. The fourth (``BAO_STATIC_SEAL_KEY``) must be backed up; if lost,
-all secrets in OpenBao are irrecoverable.
+Runtime configuration lives in ``.env`` (``OZ_*`` env vars, read directly at
+startup — there is no secret store and no sidecar).  Treat ``.env`` itself
+as the secret and back up ``OZ_SECRET_KEY``: losing it makes stored webhook
+secrets undecryptable (re-create those secrets).
 
 .. code-block:: bash
 
    # Copy the template
    cp .env.example .env
 
-   # Generate all four required secrets
-   sed -i "s|<replace-with-64-char-hex>|$(openssl rand -hex 32)|" .env
-   sed -i "s|<replace-with-32-byte-base64>|$(openssl rand -base64 32)|" .env
+   # Generate the required secrets
    sed -i "s|<replace-with-48+-char-url-safe-secret>|$(python3 -c "import secrets; print(secrets.token_urlsafe(48))")|" .env
-   sed -i "s|<replace-with-32+-char-url-safe-secret>|$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")|" .env
+   sed -i "s|<replace-with-32-byte-base64>|$(openssl rand -base64 32)|" .env
 
    # Verify the file has no remaining placeholders
    grep -c '<replace-with' .env && echo "ERROR: some secrets were not replaced" || echo "OK"
@@ -122,33 +119,28 @@ What each variable does:
    * - Variable
      - Purpose
      - Generation
-     - Stored in OpenBao after boot?
-   * - ``BAO_STATIC_SEAL_KEY``
-     - OpenBao auto-unseal key (AES-256-GCM). **Back this up** — if lost,
-       all OpenBao secrets are irrecoverable.
-     - ``openssl rand -hex 32`` (64 hex chars)
-     - No (used by OpenBao directly)
+   * - ``OZ_SECRET_KEY``
+     - JWT signing and webhook-secret encryption (Fernet subkeys via
+       HKDF-SHA256). **Back this up** — if lost, stored webhook secrets are
+       undecryptable and must be re-created. Min 32 chars.
+     - ``python3 -c "import secrets; print(secrets.token_urlsafe(48))"``
    * - ``POSTGRES_PASSWORD`` **(Option A only)**
      - Postgres superuser password for first-boot cluster init — only when
-       using ``--profile local-db``. Auto-rotated after boot. Not needed
-       for Option B (external Postgres).
+       using ``--profile local-db``. Not needed for Option B (external
+       Postgres).
      - ``openssl rand -base64 32``
-     - Discarded after rotation
-   * - ``OZ_SECRET_KEY``
-     - JWT signing and application crypto operations.
-     - ``python -c "import secrets; print(secrets.token_urlsafe(48))"``
-     - Yes (in system secret)
-   * - ``OZ_WEBHOOK_SIGNING_SECRET``
-     - HMAC-SHA256 webhook signing key (Svix-compatible).
-     - ``python -c "import secrets; print(secrets.token_urlsafe(32))"``
-     - Yes (in system secret)
+   * - ``OZ_DATABASE_URL``
+     - PostgreSQL connection string (``postgresql+asyncpg://``). Required;
+       the api/worker entrypoints fail fast when it is unset. For
+       Option A, ``postgres-init`` prints the app/migrator URLs to copy in.
+     - set in ``.env``
 
 .. note::
 
-   If you see ``<replace-with-*>`` values remaining in ``.env``, Docker Compose
-   will refuse to start with an explicit error message naming the missing
-   variable.  The ``:?`` modifier on every required env var is fail-fast by
-   design.
+   If ``.env`` still holds ``<replace-with-*>`` placeholders or a required
+   var is missing, the api/worker entrypoints refuse to boot with a FATAL
+   naming the missing variable — fail-fast by design.  See
+   :ref:`core-configuration-secrets` in :doc:`/domains/core`.
 
 Step 3 — Start the stack
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -163,7 +155,7 @@ Choose one of the two options:
 
 This pulls the images and starts every service including the embedded
 ``postgres`` and **FalkorDB (default graph backend, host port 6381, always on
-— no profile needed)** in the correct dependency order (8-phase DAG, 41–48s).
+— no profile needed)** in the correct dependency order.
 PostgreSQL graph backend is **deprecated** and will be removed in ``v1.1.0`` — new
 deployments must use FalkorDB. No ``make migrate``, no manual secret copy-paste.
 
@@ -187,13 +179,11 @@ container as it resolves to the container's own netns and will fail):
 
    docker compose --env-file .env -f infra/docker-compose.backend.yml up -d
 
-No ``--profile local-db`` here — ``postgres``, ``postgres-init``,
-``postgres-migrate``, and ``openbao-write-db`` are skipped (slim DAG,
-21–39s; FalkorDB is still always on as the default graph backend, port 6381).
-PostgreSQL graph backend is deprecated and will be removed in ``v1.1.0``.
-Secrets including ``DATABASE_URL`` are injected via OpenBao from
-``OZ_DATABASE_URL`` (``grep -c DATABASE_URL`` in the rendered secret is ``1``
-vs ``2`` for Option A).
+No ``--profile local-db`` here — ``postgres``, ``postgres-init``, and
+``postgres-migrate`` are skipped (FalkorDB is still always on as the default
+graph backend, port 6381).  PostgreSQL graph backend is deprecated and will
+be removed in ``v1.1.0``.  The api/worker read ``OZ_DATABASE_URL`` straight
+from ``.env`` (``env_file``).
 
 Step 4 — Tail the bootstrap logs (optional, but instructive)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -202,111 +192,33 @@ Step 4 — Tail the bootstrap logs (optional, but instructive)
 
    docker compose -f infra/docker-compose.backend.yml logs -f
 
-Watch for each phase completing. The full bootstrap takes **~60 seconds** on a
-cold start (first pull may take longer depending on your connection speed).
+Watch for each phase completing. Cold start takes longer on first image
+pull.
 
 -------------------------------------------
-Boot Sequence — What Happens in Those 60s
+Boot Sequence — What Happens at Startup
 -------------------------------------------
 
-The bootstrap is a directed acyclic graph enforced by Docker Compose
-``depends_on`` conditions. Two variants exist depending on the profile:
+Docker Compose enforces the boot order via ``depends_on`` conditions:
 
-**Full DAG — Option A (``--profile local-db``, 8 phases, 41–48s):**
+**Option A (``--profile local-db``):**
 
 .. code-block:: text
 
-   openbao ─► openbao-init
-                              postgres ─► postgres-init ─► postgres-migrate
-                                                               │
-                                   ┌───────────────────────────┘
-                                   ▼
-                               openbao-write-db
-                                   │
-                     ┌─────────────┴─────────────┐
-                     ▼                           ▼
-             openbao-agent-api            openbao-agent-worker
-                (sidecar)                     (sidecar)
-                     │                           │
-                     ▼                           ▼
-                    api                        worker
-                     │                           │
-                     └─────────► redis ◄─────────┘
+   postgres ─► postgres-init ─► postgres-migrate
+   redis (healthy) ──┐
+   falkordb, ollama (started) ──┼─► api, worker
 
-.. note::
-
-   ``openbao-init`` waits on ``openbao`` only, and ``postgres`` starts with
-   no ``depends_on`` — there is **no** ``openbao-init → postgres`` edge in
-   ``infra/docker-compose.backend.yml``. The two chains boot in parallel;
-   ``api``/``worker`` additionally wait on ``redis`` and ``falkordb``
-   (``service_healthy``).
-
-**Slim DAG — Option B (external Postgres, no profile, 21–39s):**
-
-.. code-block:: text
-
-   openbao ─► openbao-init ─► openbao-agent-api ─► api ─┐
-                              └─► openbao-agent-worker ─► worker ─► redis
-
-   # No postgres, postgres-init, postgres-migrate, or openbao-write-db.
-   # Agent static_secret_render_interval is 10s; grep -c DATABASE_URL is 1
-   # (vs 2 for Option A where openbao-write-db merges a second entry).
-
-Timeline (Full DAG — Option A):
-
-+-----------------+---------------------------------------------------------------+
-| Time (approx.)  | Phase                                                         |
-+=================+===============================================================+
-| **0–10s**       | ``openbao`` starts. The Raft storage node boots and the       |
-|                 | ``static_kv`` seal reads ``BAO_STATIC_SEAL_KEY`` from the     |
-|                 | environment. The healthcheck waits for ``"sealed":false``.    |
-+-----------------+---------------------------------------------------------------+
-| **10–30s**      | ``openbao-init`` runs. On first boot: initialises the cluster |
-|                 | (5 key shares, 3 threshold), unseals, mounts KV v2, writes    |
-|                 | ACL policies, creates AppRoles (``openzync-app`` and          |
-|                 | ``openzync-worker``), enables the Transit engine, and writes  |
-|                 | the system secret (all ``OZ_*`` vars minus ``DATABASE_URL``)  |
-|                 | to ``system/config/data/system``.                             |
-+-----------------+---------------------------------------------------------------+
-| **30–40s**      | ``postgres`` starts (``pgvector/pgvector:pg15``). The         |
-|                 | healthcheck waits for ``pg_isready``.                         |
-+-----------------+---------------------------------------------------------------+
-| **40–50s**      | ``postgres-init`` connects as the superuser, creates the      |
-|                 | ``openzync`` database and two least-privilege roles:          |
-|                 | ``openzync_migrator`` (DDL) and ``openzync_app`` (CRUD).      |
-|                 | Passwords are auto-generated and written to                   |
-|                 | ``/bao-init/db-creds.json`` (mode 0600).                      |
-+-----------------+---------------------------------------------------------------+
-| **40–50s**      | ``postgres-migrate`` runs ``alembic upgrade head`` using the  |
-|                 | migrator credentials from ``db-creds.json``. Applies all      |
-|                 | schema migrations (tables, indexes, extensions).              |
-+-----------------+---------------------------------------------------------------+
-| **50–55s**      | ``openbao-write-db`` reads ``db-creds.json``, constructs      |
-|                 | ``DATABASE_URL`` (``postgresql+asyncpg://openzync_app:<pw>    |
-|                 | @postgres:5432/openzync``), and merges it into the OpenBao    |
-|                 | system secret using CAS (Check-And-Set) to prevent concurrent |
-|                 | overwrites.                                                    |
-+-----------------+---------------------------------------------------------------+
-| **55–60s**      | ``openbao-agent-api`` and ``openbao-agent-worker`` sidecars   |
-|                 | authenticate via AppRole, render the system secret to         |
-|                 | ``/run/secrets/system.env`` (``KEY=VALUE`` lines). The        |
-|                 | ``api`` and ``worker`` entrypoints source this file and       |
-|                 | ``exec`` uvicorn / ARQ.                                       |
-+-----------------+---------------------------------------------------------------+
-
-.. note::
-
-   **Option A only:** the ``30–55s`` postgres phases (``postgres``,
-   ``postgres-init``, ``postgres-migrate``, ``openbao-write-db``) are skipped
-   in **Option B**. Option B's slim DAG completes in **21–39s** (vs **41–48s**
-   for Option A) — roughly ``0–30s`` total: ``openbao`` → ``openbao-init`` →
-   ``openbao-agent-*`` → ``api``/``worker`` → ``redis``. The Agent
-   ``static_secret_render_interval`` is ``10s``.
+**Option B (external Postgres, no profile):** the three ``postgres-*``
+services are skipped; ``api``/``worker`` start once ``redis`` is healthy
+(``falkordb``/``ollama`` are start-order only — outages degrade, never block
+boot).  ``api`` and ``worker`` take plain ``.env`` via ``env_file`` and
+fail fast on missing ``OZ_DATABASE_URL`` / ``OZ_SECRET_KEY`` — there are no
+secret-rendering sidecars.
 
 After either sequence, the API is available at ``http://localhost:8000`` and
 the ARQ worker is listening on the Redis queue for enrichment jobs.
 
--------------------------
 Verify the Installation
 -------------------------
 
@@ -344,17 +256,15 @@ Expected response:
    }
 
 If you get a ``503`` with ``"database": false`` or ``"redis": false``, wait a
-few more seconds and retry — the api container may have started before the
-sidecar finished rendering the secrets. See :ref:`quickstart-troubleshooting`
-below.
+few more seconds and retry. See :ref:`quickstart-troubleshooting` below.
 
 .. note::
 
    ``docker compose --env-file .env -f infra/docker-compose.backend.yml ps``
    for **Option B** shows no ``postgres`` / ``postgres-init`` /
-   ``postgres-migrate`` / ``openbao-write-db`` services, but ``/health``
-   and ``/ready`` still return ``200`` with ``"database": true`` when the
-   external Postgres is reachable.
+   ``postgres-migrate`` services, but ``/health`` and ``/ready`` still
+   return ``200`` with ``"database": true`` when the external Postgres is
+   reachable.
 
 -----------------
 First API Calls
@@ -669,36 +579,30 @@ restart), run only the infrastructure in Docker and start the API locally:
 
 .. code-block:: bash
 
-   # Start only the supporting containers (OpenBao, Postgres, Redis, FalkorDB,
-   # worker, and the OpenBao Agent sidecars) — Option A (local-db):
-   # (falkordb is required: api/worker declare depends_on it, so omitting it
-   # breaks the local api's graph-backend health check.)
+   # Start only the supporting containers (Postgres, Redis, FalkorDB, worker)
+   # — Option A (local-db):
    docker compose --env-file .env -f infra/docker-compose.backend.yml --profile local-db up -d \
-     openbao postgres redis falkordb worker openbao-agent-api
+     postgres redis falkordb worker
 
    # For Option B (external Postgres), omit postgres and the profile:
    # docker compose --env-file .env -f infra/docker-compose.backend.yml up -d \
-   #   openbao redis falkordb worker openbao-agent-api
+   #   redis falkordb worker
 
-   # Wait for the bootstrap sequence to complete (~60s Option A, ~30s Option B),
-   # then start the API with hot-reload
+   # Then start the API with hot-reload (sources .env itself)
    make dev
 
    # The API is now running at http://localhost:8000 with live reload.
    # Any change to a .py file triggers an automatic restart.
 
-The local API process reads configuration from OpenBao (via the OpenBao Agent
-sidecar) — just like the containerised API.  No additional configuration is
-needed.
+The local API process reads configuration from ``.env`` (``OZ_*`` env vars)
+— the same values the containerised API gets via ``env_file``.  No
+additional configuration is needed.
 
 .. warning::
 
-   ``make dev`` (host OpenBao on ``127.0.0.1:8200`` plus host Postgres,
-   Redis and FalkorDB via ``scripts/dev_preflight.sh``) and the Compose
-   stack (``openzync-openbao`` / ``openzync-postgres`` on the same ports)
-   **cannot run at the same time** — stop the Compose stack first
-   (``docker compose --env-file .env -f infra/docker-compose.backend.yml
-   [--profile local-db] down``) before ``make dev``, and vice versa.
+   ``make dev`` binds host port ``8000`` — stop the Compose ``api`` service
+   first (``docker compose --env-file .env -f infra/docker-compose.backend.yml
+   [--profile local-db] stop api``) before ``make dev``, and vice versa.
 
 Useful Makefile targets for development:
 
@@ -726,7 +630,7 @@ Useful Makefile targets for development:
    * - ``make docker-logs``
      - Tail logs from all containers
    * - ``make docker-reset``
-     - Full reset — removes all volumes (OpenBao state, Postgres data, etc.)
+     - Full reset — removes all volumes (Postgres data, etc.)
    * - ``make docs-build``
      - Build the Sphinx documentation
    * - ``make docs-watch``
@@ -749,7 +653,7 @@ Troubleshooting
 Issue: Port already in use
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If port 8000 (or 5432, 6380, 6381, 8200) is already allocated:
+If port 8000 (or 5432, 6380, 6381) is already allocated:
 
 .. code-block:: bash
 
@@ -765,9 +669,10 @@ Issue: Docker Compose fails with "required variable is unset"
 The ``:?`` modifier in the compose file means every required env var must be
 set.  Common causes:
 
-* ``.env`` has placeholder values (``<replace-with-64-char-hex>``) instead of
+* ``.env`` has placeholder values (``<replace-with-*>``) instead of
   generated secrets.
-* ``.env`` is missing one or more of the four required variables.
+* ``.env`` is missing a required variable (``OZ_SECRET_KEY``,
+  ``OZ_DATABASE_URL``).
 
 Fix:
 
@@ -777,38 +682,31 @@ Fix:
    grep -n '<replace-with' .env
    # Replace as shown in Step 2 of Clone and Bootstrap
 
-Issue: OpenBao seal key lost and OpenBao won't start
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Issue: Lost ``OZ_SECRET_KEY``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-If ``BAO_STATIC_SEAL_KEY`` is lost, **all secrets in OpenBao are
-irrecoverable**.  The only option is a full reset:
-
-.. code-block:: bash
-
-   make docker-reset
-
-This destroys all Docker volumes (OpenBao Raft data, PostgreSQL data, Redis
-data).  You will need to re-bootstrap from scratch.
+If ``OZ_SECRET_KEY`` is lost, stored webhook signing secrets are
+undecryptable — re-create each webhook's secret under the current key.
+There is no recovery for the old ciphertexts.  (Legacy
+``vault:``-prefixed ciphertexts are likewise rejected on decrypt.)
 
 .. warning::
 
    ``make docker-reset`` deletes **all data**.  There is no recovery path.
-   Back up ``BAO_STATIC_SEAL_KEY`` in a password manager or secrets vault.
+   Back up ``.env`` (especially ``OZ_SECRET_KEY``) in a password manager.
 
-Issue: Stale credentials after restart (cold-boot loop)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Issue: Stale ``.env`` after ``postgres-init`` password rotation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A restart without ``down -v`` leaves a stale ``DATABASE_URL`` in OpenBao:
-``init_postgres.sh`` rotates DB passwords on every boot, while
-``write_db_to_openbao.sh`` short-circuits on its marker file and never
-re-merges the fresh password.  The cold-boot loop must therefore be:
+``postgres-init`` rotates the migrator/app passwords on each run (unless
+``POSTGRES_MIGRATOR_PASSWORD`` / ``POSTGRES_APP_PASSWORD`` are pinned), so
+``OZ_DATABASE_URL`` in ``.env`` can go stale.  Refresh it from the export
+snippet ``postgres-init`` printed, then restart:
 
 .. code-block:: bash
 
    docker compose --env-file .env -f infra/docker-compose.backend.yml \
-     --profile local-db down -v   # -v is required (password rotation vs marker)
-   docker compose --env-file .env -f infra/docker-compose.backend.yml \
-     --profile local-db up -d --build   # --build so one-shot init images are fresh
+     --profile local-db up -d --build
 
 (omit ``--profile local-db`` for Option B / external Postgres.)
 
@@ -823,12 +721,6 @@ report ``false``:
    # Check the api logs for startup errors
    docker compose -f infra/docker-compose.backend.yml logs api
 
-   # Check the Agent sidecar — the api waits for the rendered env file
-   docker compose -f infra/docker-compose.backend.yml logs openbao-agent-api
-
-   # Common cause: the Agent is still authenticating or rendering secrets.
-   # The healthcheck allows up to 90s for this.  If it exceeds 90s, the
-   # sidecar may be in a crash loop — check with:
    docker compose -f infra/docker-compose.backend.yml ps
 
 Issue: Signup returns 429 (rate limited)
@@ -851,31 +743,9 @@ Issue: Migration failures
    # Migrations can also be run manually against the bootstrapped database:
    make migrate
 
-Administrative OpenBao access
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The root token is at ``/bao-init/root-token`` inside the ``openbao-init-data``
-volume.  Access it with:
-
-.. code-block:: bash
-
-   docker compose -f infra/docker-compose.backend.yml run --rm openbao \
-     bao login $(docker compose -f infra/docker-compose.backend.yml \
-       run --rm --no-deps openbao cat /bao-init/root-token 2>/dev/null)
-
-   # List the system secret
-   docker compose -f infra/docker-compose.backend.yml exec openbao \
-     bao kv get -namespace=system/ config/data/system
-
-.. caution::
-
-   The root token is powerful.  In production, set
-   ``BAO_REVOKE_ROOT_TOKEN=true`` on the ``openbao-init`` service to revoke
-   it after bootstrap.
-
---------
+----------
 Next Steps
---------
+----------
 
 * :doc:`/domains/infrastructure` — detailed deployment configuration (Helm
   chart, NGINX, observability stack).

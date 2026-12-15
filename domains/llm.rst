@@ -1160,9 +1160,10 @@ API Key Resolution
 ~~~~~~~~~~~~~~~~~~
 
 API keys are resolved **exclusively** from per-user configuration, **not**
-from environment variables.  The per-user config dict is stored in OpenBao
-under each organisation's namespace and fetched at runtime via
-:func:`core.platform_config.get_platform_config`.
+from environment variables.  The per-user config dict is stored in the
+user's ``users.config_override`` JSONB row and fetched at runtime via
+:func:`core.platform_config.get_platform_config` (the admin HTTP read is
+gated by ``configuration:read``; own-config reads require the user's JWT).
 
 The mapping of config keys to provider constructors is:
 
@@ -1186,10 +1187,11 @@ operator to ``PATCH /admin/platform-config``.
 
 .. note::
 
-   The actual storage of these API keys in OpenBao is encrypted using the
-   Transit engine (see :class:`core.transit.TransitManager`).  The
-   :func:`core.platform_config.get_platform_config` function returns decrypted values
-   at runtime, so the LLM backends always receive plaintext API keys.
+   Provider API keys are stored as-is in ``users.config_override`` — no code
+   path encrypts them at rest.  ``get_platform_config`` returns the stored
+   values at runtime, so the LLM backends receive plaintext API keys.  (The
+   only ``core.crypto`` encryption purpose in the codebase is webhook
+   secrets.)
 
 
 Prompt Caching Architecture

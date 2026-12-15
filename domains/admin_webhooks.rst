@@ -17,8 +17,8 @@ Admin & Webhooks Domain
 
    * Multi-tenant isolation via ``organization_id`` on every query — all admin
      endpoints are scoped to the authenticated organization.
-   * Per-user configuration is stored in OpenBao and cached in Redis — no
-     env-var fallback, static defaults shipped via YAML.
+   * Per-user configuration is stored in ``users.config_override`` and cached
+     in Redis — no env-var fallback.
    * Webhook delivery is async (ARQ background jobs) with HMAC-SHA256 signing
      and retry semantics.
    * Audit logs are append-only — ``AuditLog`` and ``LLMUsage`` models are
@@ -74,21 +74,23 @@ level, and every repository method accepts an ``organization_id`` parameter.
 Per-Organization Configuration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Organizations can configure their own LLM backend, embedding model, graph
-backend, and behavioural settings through the ``organizations.config`` JSONB
-column and the per-user OpenBao namespace.
+Users can configure their own LLM backend, embedding model, graph backend,
+and behavioural settings in the ``users.config_override`` JSONB column.
+The admin HTTP read (``GET /admin/platform-config``) is gated by
+``configuration:read``; ``GET /v1/me/config`` requires the user's own JWT;
+internal reads are ungated.
 
 **Config resolution order** (defined in ``core.platform_config``):
 
-1. **Redis cache** (key ``platform_config:{user_id}``, TTL 5 min) — performance
+1. **Redis cache** (key ``platform_config:{user_id}``, TTL 300s) — performance
    optimisation.  Cache failures are logged at ERROR but the request
-   continues to OpenBao.
-2. **OpenBao KV** (per-user namespace ``org_<uuid>/config/``) — authoritative
-   source.  OpenBao failures propagate as hard errors.
+   continues to the DB.
+2. **``users.config_override``** — authoritative source.  DB failures
+   propagate as hard errors.  (``get_platform_config(user_id, redis, db)``
+   — no secrets-backend client parameter.)
 
-There is **no** env-var fallback — if a field is not set in OpenBao it is
-returned as ``None`` and the caller decides what to do (typically falling back
-to built-in defaults in ``core.config.Settings``).
+There is **no** env-var fallback — if a field is not set in the DB it is
+returned as ``None`` and the caller decides what to do.
 
 The config schema (``schemas.platform_config.PlatformConfigBase``) covers:
 
@@ -124,9 +126,9 @@ Webhook delivery is fully asynchronous.  When a service calls
 
     t=<unix_timestamp>,v1=<hex_signature>
 
-The signature is HMAC-SHA256 of ``"<timestamp>.<body>"`` using the global
-``WEBHOOK_SIGNING_SECRET``.  Consumers verify by recomputing the same HMAC
-and comparing it with the ``v1`` value.
+The signature is HMAC-SHA256 of ``"<timestamp>.<body>"`` using the
+endpoint's own signing secret.  Consumers verify by recomputing the same
+HMAC and comparing it with the ``v1`` value.
 
 **Retry policy**: (implemented in the ARQ worker — the service layer defines
 attempt tracking in ``WebhookDeliveryLog``.)  Every delivery attempt creates
@@ -137,9 +139,10 @@ success/failure, and error message.
 The ARQ worker handles retries.  The ``(episode_id, schema_id)`` unique
 constraint on ``StructuredExtraction`` prevents duplicate extraction records.
 
-**Shared secret**: All endpoints share the same global signing secret
-(``OZ_WEBHOOK_SIGNING_SECRET`` env var).  Rotating the secret cycles all
-consumers.  The secret is returned once at endpoint creation time.
+**Per-endpoint secret**: Each endpoint has its own signing secret,
+encrypted at rest via ``core.crypto`` (Fernet/HKDF-SHA256, purpose
+``"webhook-secret"``, AAD = endpoint id).  Rotating one endpoint's secret
+affects only that endpoint.  The secret is returned once at creation time.
 
 .. _admin-webhook-event-types:
 
@@ -650,9 +653,7 @@ OrganizationService
 
       1. Creates an ``Organization`` record.
       2. Seeds default prompt templates for the new org.
-      3. Bootstraps the OpenBao namespace + default config (non-fatal —
-         failures are logged but do not prevent org creation).
-      4. Commits everything atomically.
+      3. Commits everything atomically.
 
       No default project and no API key are created — both are created
       afterwards through authenticated endpoints.
@@ -679,8 +680,8 @@ PlatformConfigService
 .. class:: PlatformConfigService
 
    Business logic for per-user configuration management.  Orchestrates
-   the config update flow: validate → delegate to ``core.platform_config`` for the
-   OpenBao update + cache invalidation → return stored config.
+   the config update flow: validate → merge into ``users.config_override``
+   + cache invalidation → return stored config.
 
    .. method:: get_config(user_id: UUID) -> PlatformConfigBase
 
@@ -821,9 +822,10 @@ WebhookService
 
    .. method:: create_endpoint(organization_id: UUID, name: str, url: str, events: list[str] | None = None) -> tuple[dict, str]
 
-      Create a webhook endpoint.  Returns a tuple of ``(endpoint_dict,
-      global_signing_secret)``.  The global ``WEBHOOK_SIGNING_SECRET`` is
-      returned so the consumer can verify HMAC-SHA256 signatures.
+      Create a webhook endpoint.  The per-endpoint signing secret is
+      encrypted at rest via ``core.crypto`` (Fernet/HKDF-SHA256, purpose
+      ``"webhook-secret"``, AAD = endpoint id) and returned once so the
+      consumer can verify HMAC-SHA256 signatures.
 
    .. method:: update_endpoint(endpoint_id: UUID, organization_id: UUID, updates: Mapping[str, object]) -> dict | None
 
@@ -1113,7 +1115,8 @@ Router prefix: ``/admin/platform-config``, tags: ``Admin - Platform Config``
    ``GET /admin/platform-config``
 
    Get the stored configuration for the current organization.  Returns only
-   the fields explicitly set in OpenBao.  Unset fields are ``null``.
+   the fields explicitly set in ``users.config_override``.  Unset fields are
+   ``null``.
 
 .. function:: routers.admin_platform_config.update_platform_config(body, _user_id, service) -> PlatformConfigBase
 
@@ -1176,7 +1179,7 @@ Router prefix: ``/v1/admin/webhooks``, tags: ``Admin Webhooks``
 
    ``POST /v1/admin/webhooks`` (status 201)
 
-   Create a new webhook endpoint.  Returns the global webhook signing secret
+   Create a new webhook endpoint.  Returns the endpoint's signing secret
    so the consumer can verify HMAC-SHA256 signatures.
 
    :returns: :class:`schemas.webhook.WebhookSecretResponse`
@@ -1533,7 +1536,8 @@ Key Schemas
 
    .. attribute:: stored
 
-      Raw config stored in OpenBao — only explicitly set fields.
+      Raw config stored in ``users.config_override`` — only explicitly set
+      fields.
       ``PlatformConfigBase``.
 
 .. module:: schemas.admin_metrics
@@ -1693,34 +1697,27 @@ Core Infrastructure
 
 .. module:: core.platform_config
 
-Per-user configuration resolution — cache-first, OpenBao-authoritative.
+Per-user configuration resolution — cache-first, DB-authoritative.
+See :ref:`configuration-and-secrets` in :doc:`/domains/core`.
 
 .. function:: core.platform_config.get_platform_config(
       user_id: UUID,
       redis: redis.asyncio.Redis | None = None,
-      bao_client: OpenBaoClient | None = None,
+      db: AsyncSession | None = None,
       *,
       skip_cache: bool = False,
    ) -> PlatformConfigBase
 
-   Fetch the stored config for an org: cache → OpenBao.  There is no env-var
-   fallback — every field is returned as stored in OpenBao.
+   Fetch the stored config for a user: cache → ``users.config_override``.
+   There is no env-var fallback — every field is returned as stored.
 
-   :param skip_cache: If ``True``, bypass cache and always fetch from OpenBao.
+   :param skip_cache: If ``True``, bypass cache and always fetch from the DB.
    :returns: :class:`schemas.platform_config.PlatformConfigBase` with only
              explicitly set fields.
-   :raises OpenBaoConnectionError: If *bao_client* is ``None``.
+   :raises RuntimeError: If *db* is ``None`` on a cache miss.
 
-.. function:: core.platform_config.update_platform_config(
-      user_id: UUID,
-      update_data: UpdatePlatformConfigRequest | dict[str, Any],
-      bao_client: OpenBaoClient,
-      redis: redis.asyncio.Redis | None = None,
-   ) -> PlatformConfigBase
-
-   Update stored platform config in OpenBao, invalidate cache, return fresh
-   config.  Performs a deep merge: provided keys replace existing stored
-   values.  Keys set to ``None`` are removed from the stored config.
+Writes go through ``UserConfigService.update_override`` (deep-merge into
+``config_override``; cache-invalidation failure aborts the save).
 
 .. module:: core.email
 
